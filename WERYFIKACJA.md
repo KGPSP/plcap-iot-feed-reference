@@ -32,6 +32,28 @@ make ALSA=1 test
 
 `make asan` buduje binaria z sanitizerami po czyszczeniu. Przed zmianą wariantu `ALSA` lub powrotem do zwykłej kompilacji uruchom `make clean`. `make e2e` wymaga, by `python3` w `PATH` miał dostęp do `cryptography`.
 
+## Zrzuty z uruchomienia
+
+Próby z 18.11.2026 przeprowadzono na lokalnym stanowisku `demo` dla commitu `2a7f78e`. Zrzuty pokazują zapis poleceń i ich rzeczywiste wyniki. W obserwacji żaden odbiornik nie uruchamia wyjścia. W teście E2E wyjściem jest plik PCM, a PTT rejestruje atrapa. [Instrukcja uruchomienia obu odbiorników](INTEGRACJA.md#4-uruchom-obie-implementacje-na-tym-samym-stanowisku)
+
+### Python w obserwacji
+
+`inicjalizuj` zapisuje stan, `sprawdz` potwierdza podpis, a `uruchom --raz` zapisuje decyzję `OBSERWACJA` dla komendy testowej.
+
+![Konsola odbiornika Python z poprawnym podpisem i wpisem OBSERWACJA](assets/zrzuty/python-obserwacja.png)
+
+### C w obserwacji
+
+Odbiornik C potwierdza podpis oraz kwalifikuje ten sam `iotCommandId`, korzystając z własnego pliku stanu.
+
+![Konsola odbiornika C w symulacji z poprawnym podpisem i wpisem OBSERWACJA](assets/zrzuty/c-obserwacja.png)
+
+### C z zapisem PCM
+
+`make e2e` potwierdza jeden cykl, 16 000 zgodnych ramek i ciszę w prawym kanale. Wpis `Terminated: 15` dotyczy zatrzymania lokalnego serwera przez skrypt po zakończeniu próby.
+
+![Wynik make e2e z 16 000 zgodnych ramek i zakończonym cyklem](assets/zrzuty/c-e2e.png)
+
 ## Wynik przeglądu kodu z 18.11.2026
 
 | Zakres | Wynik |

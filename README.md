@@ -26,6 +26,7 @@ flowchart LR
 | Kod i podłączenie lokalnych poleceń `start` i `stop` | [Odbiornik w Pythonie](odbiornik/README.md) |
 | Kod C11, lokalny WAV, ALSA i PTT | [Odbiornik w C](odbiornik-c/README.md) |
 | Próby, wyniki i znane usterki | [Weryfikacja](WERYFIKACJA.md) |
+| Zrzuty z pracy odbiorników i testu E2E | [Zrzuty z uruchomienia](WERYFIKACJA.md#zrzuty-z-uruchomienia) |
 
 Publiczny profil umożliwia odbiór polecenia alarmu i anulowanie oczekującego startu. Dźwięk odwołania wymaga osobnej funkcji lokalnej. Dziennik punktu zapisuje wynik obsługi komendy.
 
