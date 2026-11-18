@@ -1,0 +1,1364 @@
+#!/usr/bin/env python3
+"""
+Odbiornik publicznego IoT Feed PL-CAP - implementacja referencyjna dla wariantu A.
+
+Wariant A (wzór porozumienia KG PSP v1.2, § 3 ust. 2): sterownik syreny pracuje
+jako odbiornik publicznego IoT Feed. Sam łączy się z serwerem przez HTTPS,
+pobiera podpisaną listę komend, sprawdza podpis Ed25519 zatwierdzonym kluczem
+publicznym Operatora i wykonuje wyłącznie komendy dla swojego obszaru (TERC).
+Do serwera niczego nie wysyła - profil PL-CAP-DIST-IOT jest jednokierunkowy.
+
+Polecenia:
+  klucz        pobiera zestaw kluczy publicznych do potwierdzenia poza pasmem
+  sprawdz      jednorazowa diagnostyka serwera, klucza i feedu (niczego nie zmienia)
+  inicjalizuj  pierwsze utworzenie trwałego stanu (wykonuje uprawniona obsługa)
+  uruchom      praca ciągła w trybie z konfiguracji: obserwacja albo wykonanie
+
+Wymagania: Python 3.9+, pakiet cryptography (requirements.txt), Linux albo macOS.
+Instrukcja: ../README.md
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import email.utils
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_public_key,
+)
+
+# Przewodnik integracji i źródła danych są w ../INTEGRACJA.md i ../ZRODLA.md.
+# Metadane Operatora podają wspierany kontrakt dla dystrybucji poleceń PL-CAP-DIST-IOT.
+WERSJA = "1.0.0"
+PROFIL = "PL-CAP-DIST-IOT"
+ZAKRES_PODPISU = ["feed-without-signature"]
+START = "START"
+CANCEL_PENDING = "CANCEL_PENDING"
+# Pary typu i kodu sygnału z profilu 0.1 i słownika 2026.1 (GET /api/v1/iot/dictionaries).
+PARY_KOMEND = {
+    (START, "SIREN_ALARM_MODULATED_3M"),
+    (CANCEL_PENDING, "SIREN_CANCEL_PENDING"),
+}
+CZAS_SYGNALU_S = 180.0  # alarm modulowany 3 min (załącznik do rozporządzenia, Dz.U. 2025 poz. 645)
+RETENCJA = timedelta(hours=24)  # IOT-CONF-024
+MAKS_ODPOWIEDZ = 2 * 1024 * 1024
+ODSTEPY_AWARYJNE_S = (30.0, 60.0, 120.0)
+MAKS_RETRY_AFTER_S = 3600.0
+USER_AGENT = f"odbiornik-iot-feed-wariant-a/{WERSJA}"
+
+SCIEZKA_FEED = "/api/v1/iot/feed"
+SCIEZKA_PROFIL = "/api/v1/iot/profile"
+SCIEZKA_SLOWNIKI = "/api/v1/iot/dictionaries"
+SCIEZKA_KLUCZ = "/api/v1/iot/public-key"
+
+WYMAGANE_POLA_FEEDU = (
+    "profile", "profileVersion", "environment", "dictionaryVersion", "generatedAt",
+    "sequence", "feedExpiresAt", "activeCommands", "eventWindow", "signature",
+)
+WYMAGANE_POLA_KOMENDY = (
+    "iotCommandId", "commandType", "targetDeviceClass", "signalCode", "capIdentifier",
+    "capMsgType", "capStatus", "capReferences", "state", "commandSequence",
+    "replacesCommandIds", "area", "actionNotBefore", "actionNotAfter", "createdAt",
+)
+
+log = logging.getLogger("odbiornik")
+
+
+# ---------------------------------------------------------------------------
+# 1. Reguła zawierania TERC (ADR-0070, IOT-CONF-035..039)
+# ---------------------------------------------------------------------------
+
+# [0-9] zamiast \d: w Pythonie \d dopuszcza cyfry spoza ASCII (np. "２０").
+_TERC = re.compile(r"[0-9]{2}(?:[0-9]{2}(?:[0-9]{3})?)?")
+NAZWY_GEOKODOW_TERC = frozenset(
+    {"TERYT", "PL-TERYT:TERC-WOJ", "PL-TERYT:TERC-POW", "PL-TERYT:TERC-GMI"}
+)
+
+
+def _kod(kod: Any) -> Optional[str]:
+    """Kod w postaci kanonicznej (2, 4 albo 7 cyfr albo "PL") albo None (fail-closed)."""
+    if not isinstance(kod, str):
+        return None
+    wartosc = kod.strip()
+    if wartosc.upper() == "PL":
+        return "PL"
+    return wartosc if _TERC.fullmatch(wartosc) else None
+
+
+def obszar_obejmuje(kod_alertu: Any, kod_urzadzenia: Any) -> bool:
+    """Czy obszar alertu obejmuje CAŁY teren urządzenia (równy albo nadrzędny)."""
+    alert = _kod(kod_alertu)
+    urzadzenie = _kod(kod_urzadzenia)
+    if alert is None or urzadzenie is None:
+        return False
+    if alert == "PL":
+        return True
+    if urzadzenie == "PL":
+        return False
+    if alert == urzadzenie:
+        return True
+    if len(alert) == 7:
+        # Gmina jest nadrzędna wyłącznie wobec własnych części: gmina
+        # miejsko-wiejska (rodzaj 3) obejmuje miasto (4) i obszar wiejski (5).
+        return (
+            len(urzadzenie) == 7
+            and alert[:6] == urzadzenie[:6]
+            and alert[6] == "3"
+            and urzadzenie[6] in ("4", "5")
+        )
+    return urzadzenie.startswith(alert)  # województwo (2) i powiat (4): prefiks
+
+
+def geokod_obejmuje(geokod: Any, kod_urzadzenia: str) -> bool:
+    if not isinstance(geokod, dict) or geokod.get("valueName") not in NAZWY_GEOKODOW_TERC:
+        return False  # PL-TERYT:SIMC, PL-TERYT:ULIC i inne rejestry są pomijane
+    return obszar_obejmuje(geokod.get("value"), kod_urzadzenia)
+
+
+def komenda_obejmuje(komenda: dict, kody_urzadzenia: List[str]) -> bool:
+    """Wystarczy jeden geokod komendy obejmujący jeden z kodów urządzenia."""
+    obszar = komenda.get("area")
+    geokody = obszar.get("geocodes") if isinstance(obszar, dict) else None
+    if not isinstance(geokody, list):
+        return False
+    return any(geokod_obejmuje(g, k) for g in geokody for k in kody_urzadzenia)
+
+
+# ---------------------------------------------------------------------------
+# 2. Kanoniczny JSON i podpis Ed25519 (IOT-CONF-013..015)
+# ---------------------------------------------------------------------------
+
+def _odrzuc_stala(nazwa: str) -> Any:
+    raise ValueError(f"niedozwolona wartość JSON: {nazwa}")
+
+
+def wczytaj_json(dane: bytes) -> Any:
+    return json.loads(dane.decode("utf-8"), parse_constant=_odrzuc_stala)
+
+
+def kanoniczny_json(wartosc: Any) -> bytes:
+    """Klucze każdego obiektu posortowane, bez białych znaków, tablice w kolejności, UTF-8.
+
+    Odpowiada canonicalizeJson z CAP_ALERT (JSON.stringify z sortowaniem kluczy).
+    Zgodność potwierdza wzorzec golden vector i próbka z serwera (testy).
+    """
+    return json.dumps(
+        wartosc, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+
+
+def _base64url(tekst: Any) -> bytes:
+    if not isinstance(tekst, str) or not _BASE64URL.fullmatch(tekst):
+        raise ValueError("podpis nie jest base64url")
+    rdzen = tekst.rstrip("=")
+    return base64.urlsafe_b64decode(rdzen + "=" * (-len(rdzen) % 4))
+
+
+def sprawdz_podpis(feed: dict, klucze: Dict[str, Ed25519PublicKey]) -> Tuple[bool, str]:
+    # Mapa kluczy pochodzi z konfiguracji urządzenia. Kid z feedu wybiera istniejący wpis.
+    # Podpis obejmuje także eventWindow. Regułę serializacji sprawdzają podpisane wektory.
+    """Weryfikuje podpis feedu. Zwraca (wynik, przyczyna)."""
+    podpis = feed.get("signature")
+    if not isinstance(podpis, dict):
+        return False, "brak_podpisu"
+    if podpis.get("alg") != "Ed25519":
+        return False, "niedozwolony_algorytm"
+    if podpis.get("signedFields") != ZAKRES_PODPISU:
+        return False, "niedozwolony_zakres_podpisu"
+    kid = podpis.get("kid")
+    klucz = klucze.get(kid) if isinstance(kid, str) else None
+    if klucz is None:
+        return False, f"nieznany_kid:{kid}"
+    try:
+        wartosc = _base64url(podpis.get("value"))
+        if len(wartosc) != 64:
+            return False, "zly_format_podpisu"
+        tresc = kanoniczny_json({k: v for k, v in feed.items() if k != "signature"})
+        klucz.verify(wartosc, tresc)
+    except InvalidSignature:
+        return False, "podpis_niepoprawny"
+    except (ValueError, TypeError, UnicodeError):
+        return False, "zly_format_podpisu"
+    return True, "ok"
+
+
+def odcisk_klucza(klucz: Ed25519PublicKey) -> str:
+    """SHA-256 nad bajtami SPKI DER (hex) - tak liczy go serwer (fingerprintSha256)."""
+    der = klucz.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return hashlib.sha256(der).hexdigest()
+
+
+def wczytaj_klucz_pem(pem: bytes) -> Ed25519PublicKey:
+    klucz = load_pem_public_key(pem)
+    if not isinstance(klucz, Ed25519PublicKey):
+        raise ValueError("klucz nie jest kluczem publicznym Ed25519")
+    return klucz
+
+
+# ---------------------------------------------------------------------------
+# 3. Czas
+# ---------------------------------------------------------------------------
+
+_ISO = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.([0-9]{1,6}))?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
+def czas_iso(wartosc: Any) -> datetime:
+    """Znacznik czasu ze strefą (np. 2026-11-17T15:30:10.000Z) -> datetime UTC."""
+    if not isinstance(wartosc, str):
+        raise ValueError("czas nie jest tekstem")
+    dopasowanie = _ISO.fullmatch(wartosc)
+    if not dopasowanie:
+        raise ValueError(f"niepoprawny znacznik czasu: {wartosc!r}")
+    tekst = wartosc[:-1] + "+00:00" if wartosc.endswith("Z") else wartosc
+    ulamek = dopasowanie.group(1)
+    if ulamek:  # Python < 3.11 przyjmuje wyłącznie 3 albo 6 cyfr ułamka
+        tekst = tekst.replace("." + ulamek, "." + ulamek.ljust(6, "0"), 1)
+    return datetime.fromisoformat(tekst).astimezone(timezone.utc)
+
+
+def iso(chwila: datetime) -> str:
+    return chwila.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def teraz_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# 4. Konfiguracja
+# ---------------------------------------------------------------------------
+
+class BladKonfiguracji(Exception):
+    pass
+
+
+@dataclass
+class ZaufanyKlucz:
+    kid: str
+    klucz: Ed25519PublicKey
+    odcisk: str
+    wazny_do: Optional[datetime] = None
+
+
+@dataclass
+class Konfiguracja:
+    serwer: str
+    srodowisko: str
+    wersje_profilu: List[str]
+    wersje_slownika: List[str]
+    klasa_urzadzenia: str
+    terc: List[str]
+    klucze: List[ZaufanyKlucz]
+    plik_stanu: Path
+    tryb: str = "obserwacja"
+    okres_s: float = 30.0
+    timeout_s: float = 10.0
+    max_rozjazd_zegara_s: float = 30.0
+    wyjscie: Dict[str, Any] = field(default_factory=lambda: {"typ": "symulacja"})
+    dopusc_http_lokalny: bool = False
+
+    def adres(self, sciezka: str) -> str:
+        return self.serwer + sciezka
+
+    def aktywne_klucze(self, teraz: datetime) -> Dict[str, Ed25519PublicKey]:
+        return {k.kid: k.klucz for k in self.klucze if k.wazny_do is None or teraz < k.wazny_do}
+
+
+_ZNANE_POLA = {
+    "serwer", "srodowisko", "wersje_profilu", "wersje_slownika", "klasa_urzadzenia",
+    "terc", "klucze", "plik_stanu", "tryb", "okres_s", "timeout_s",
+    "max_rozjazd_zegara_s", "wyjscie", "dopusc_http_lokalny",
+}
+_HOSTY_LOKALNE = {"127.0.0.1", "localhost", "::1"}
+
+
+def sprawdz_adres_serwera(serwer: str, dopusc_http_lokalny: bool) -> str:
+    serwer = serwer.strip().rstrip("/")
+    czesci = urllib.parse.urlsplit(serwer)
+    if czesci.path or czesci.query or czesci.fragment or not czesci.hostname:
+        raise BladKonfiguracji("serwer: podaj sam adres, np. https://alarm.soia.info")
+    if czesci.scheme == "https":
+        return serwer
+    if czesci.scheme == "http" and dopusc_http_lokalny and czesci.hostname in _HOSTY_LOKALNE:
+        log.warning("Połączenie HTTP bez TLS z %s - dopuszczalne wyłącznie na stanowisku testowym", serwer)
+        return serwer
+    raise BladKonfiguracji("serwer musi być adresem https:// (HTTP tylko lokalnie, na stanowisku testowym)")
+
+
+def _lista_tekstow(dane: dict, nazwa: str) -> List[str]:
+    wartosc = dane.get(nazwa)
+    if not isinstance(wartosc, list) or not wartosc or not all(isinstance(x, str) and x for x in wartosc):
+        raise BladKonfiguracji(f"{nazwa}: wymagana niepusta lista tekstów")
+    return list(wartosc)
+
+
+def _liczba(dane: dict, nazwa: str, domyslna: float, od: float, do: float) -> float:
+    wartosc = dane.get(nazwa, domyslna)
+    if isinstance(wartosc, bool) or not isinstance(wartosc, (int, float)) or not od <= wartosc <= do:
+        raise BladKonfiguracji(f"{nazwa}: wymagana liczba z zakresu {od}-{do}")
+    return float(wartosc)
+
+
+def _data_waznosci(wartosc: Any) -> Optional[datetime]:
+    if wartosc is None:
+        return None
+    if isinstance(wartosc, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", wartosc):
+        return datetime.strptime(wartosc, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    try:
+        return czas_iso(wartosc)
+    except ValueError:
+        raise BladKonfiguracji(f"wazny_do: niepoprawna data {wartosc!r}") from None
+
+
+def _wczytaj_klucze(lista: Any, katalog: Path) -> List[ZaufanyKlucz]:
+    # Instalator potwierdza odcisk SPKI DER osobnym kanałem przed wpisaniem go do konfiguracji.
+    if not isinstance(lista, list) or not lista:
+        raise BladKonfiguracji("klucze: wymagany co najmniej jeden zatwierdzony klucz publiczny")
+    wynik = []
+    for pozycja in lista:
+        if not isinstance(pozycja, dict):
+            raise BladKonfiguracji("klucze: każda pozycja musi być obiektem")
+        kid = pozycja.get("kid")
+        odcisk = str(pozycja.get("odcisk_sha256", "")).strip().lower()
+        if not isinstance(kid, str) or not kid:
+            raise BladKonfiguracji("klucze: brak kid")
+        if not re.fullmatch(r"[0-9a-f]{64}", odcisk):
+            raise BladKonfiguracji(f"klucz {kid}: odcisk_sha256 musi mieć 64 znaki szesnastkowe")
+        if "plik_pem" in pozycja:
+            sciezka = (katalog / str(pozycja["plik_pem"])).resolve()
+            try:
+                pem = sciezka.read_bytes()
+            except OSError as blad:
+                raise BladKonfiguracji(f"klucz {kid}: nie można odczytać {sciezka}: {blad}") from None
+        elif isinstance(pozycja.get("pem"), str):
+            pem = pozycja["pem"].encode("ascii")
+        else:
+            raise BladKonfiguracji(f"klucz {kid}: podaj plik_pem albo pem")
+        try:
+            klucz = wczytaj_klucz_pem(pem)
+        except ValueError as blad:
+            raise BladKonfiguracji(f"klucz {kid}: {blad}") from None
+        rzeczywisty = odcisk_klucza(klucz)
+        if rzeczywisty != odcisk:
+            raise BladKonfiguracji(
+                f"klucz {kid}: odcisk materiału ({rzeczywisty}) różni się od zatwierdzonego "
+                f"({odcisk}) - możliwa podmiana klucza, nie uruchamiam"
+            )
+        wynik.append(ZaufanyKlucz(kid, klucz, odcisk, _data_waznosci(pozycja.get("wazny_do"))))
+    if len({k.kid for k in wynik}) != len(wynik):
+        raise BladKonfiguracji("klucze: powtórzony kid")
+    return wynik
+
+
+def _wczytaj_wyjscie(dane: Any) -> Dict[str, Any]:
+    if dane is None:
+        return {"typ": "symulacja"}
+    if not isinstance(dane, dict) or dane.get("typ") not in ("symulacja", "polecenie"):
+        raise BladKonfiguracji("wyjscie.typ: dozwolone 'symulacja' albo 'polecenie'")
+    if dane["typ"] == "polecenie":
+        for nazwa in ("start", "stop"):
+            argv = dane.get(nazwa)
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+                raise BladKonfiguracji(f"wyjscie.{nazwa}: wymagana lista argumentów programu (bez powłoki)")
+        _liczba(dane, "timeout_s", 10, 1, 60)
+    return dict(dane)
+
+
+def wczytaj_konfiguracje(sciezka: Path) -> Konfiguracja:
+    try:
+        dane = json.loads(sciezka.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as blad:
+        raise BladKonfiguracji(f"nie można odczytać konfiguracji {sciezka}: {blad}") from None
+    if not isinstance(dane, dict):
+        raise BladKonfiguracji("konfiguracja musi być obiektem JSON")
+    nieznane = {k for k in dane if k not in _ZNANE_POLA and not k.startswith("_")}
+    if nieznane:
+        raise BladKonfiguracji(f"nieznane pola konfiguracji: {', '.join(sorted(nieznane))}")
+    katalog = sciezka.resolve().parent
+    dopusc = dane.get("dopusc_http_lokalny", False) is True
+    serwer = sprawdz_adres_serwera(str(dane.get("serwer", "")), dopusc)
+
+    terc = _lista_tekstow(dane, "terc")
+    for kod in terc:
+        if kod != kod.strip() or _kod(kod) in (None, "PL"):
+            raise BladKonfiguracji(
+                f"terc: {kod!r} nie jest kodem TERC (2, 4 albo 7 cyfr; gmina z cyfrą rodzaju)"
+            )
+        if len(kod) < 7:
+            log.warning(
+                "terc %s: kod %s-cyfrowy. Alert narysowany na mapie niesie kody GMIN, więc to "
+                "urządzenie go pominie. Konfiguruj kodem gminy (7 cyfr) - IOT-CONF-039a.",
+                kod, len(kod),
+            )
+
+    tryb = dane.get("tryb", "obserwacja")
+    if tryb not in ("obserwacja", "wykonanie"):
+        raise BladKonfiguracji("tryb: dozwolone 'obserwacja' albo 'wykonanie'")
+    okres = _liczba(dane, "okres_s", 30, 5, 60)
+    if okres > 30:
+        log.warning("okres_s=%s: zalecany okres to 30 s (okno startu komendy trwa 180 s)", okres)
+    timeout = _liczba(dane, "timeout_s", 10, 1, 30)
+    if timeout >= okres:
+        raise BladKonfiguracji("timeout_s musi być krótszy niż okres_s")
+    plik_stanu = dane.get("plik_stanu")
+    if not isinstance(plik_stanu, str) or not plik_stanu:
+        raise BladKonfiguracji("plik_stanu: wymagana ścieżka trwałego pliku stanu")
+    for nazwa in ("srodowisko", "klasa_urzadzenia"):
+        if not isinstance(dane.get(nazwa), str) or not dane[nazwa]:
+            raise BladKonfiguracji(f"{nazwa}: wymagany tekst")
+
+    return Konfiguracja(
+        serwer=serwer,
+        srodowisko=dane["srodowisko"],
+        wersje_profilu=_lista_tekstow(dane, "wersje_profilu"),
+        wersje_slownika=_lista_tekstow(dane, "wersje_slownika"),
+        klasa_urzadzenia=dane["klasa_urzadzenia"],
+        terc=terc,
+        klucze=_wczytaj_klucze(dane.get("klucze"), katalog),
+        plik_stanu=(katalog / plik_stanu).resolve(),
+        tryb=tryb,
+        okres_s=okres,
+        timeout_s=timeout,
+        max_rozjazd_zegara_s=_liczba(dane, "max_rozjazd_zegara_s", 30, 1, 300),
+        wyjscie=_wczytaj_wyjscie(dane.get("wyjscie")),
+        dopusc_http_lokalny=dopusc,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Trwały stan (lastSequence, ETag, historia komend)
+# ---------------------------------------------------------------------------
+
+class BladStanu(Exception):
+    pass
+
+
+@dataclass
+class Stan:
+    ostatnia_sekwencja: int = 0
+    ostatni_etag: Optional[str] = None
+    feed_wygasa: Optional[str] = None
+    komendy: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    oczekujace: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    obserwacje: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    utworzono: str = ""
+
+    WERSJA_STANU = 1
+
+    def do_json(self) -> dict:
+        return {
+            "wersja_stanu": self.WERSJA_STANU,
+            "utworzono": self.utworzono,
+            "ostatnia_sekwencja": self.ostatnia_sekwencja,
+            "ostatni_etag": self.ostatni_etag,
+            "feed_wygasa": self.feed_wygasa,
+            "komendy": self.komendy,
+            "oczekujace": self.oczekujace,
+            "obserwacje": self.obserwacje,
+        }
+
+    @classmethod
+    def z_json(cls, dane: Any) -> "Stan":
+        if not isinstance(dane, dict) or dane.get("wersja_stanu") != cls.WERSJA_STANU:
+            raise BladStanu("nieobsługiwana wersja pliku stanu")
+        sekwencja = dane.get("ostatnia_sekwencja")
+        if not isinstance(sekwencja, int) or isinstance(sekwencja, bool) or sekwencja < 0:
+            raise BladStanu("ostatnia_sekwencja uszkodzona")
+        slowniki = {n: dane.get(n, {}) for n in ("komendy", "oczekujace", "obserwacje")}
+        if not all(isinstance(s, dict) for s in slowniki.values()):
+            raise BladStanu("historia komend uszkodzona")
+        return cls(
+            ostatnia_sekwencja=sekwencja,
+            ostatni_etag=dane.get("ostatni_etag"),
+            feed_wygasa=dane.get("feed_wygasa"),
+            utworzono=str(dane.get("utworzono", "")),
+            **slowniki,
+        )
+
+    def przytnij(self, teraz: datetime) -> None:
+        """Usuwa rekordy po okresie retencji. Nigdy nie zmienia ostatniej sekwencji."""
+        for slownik in (self.komendy, self.oczekujace, self.obserwacje):
+            for cid in [c for c, r in slownik.items() if _po_retencji(r, teraz)]:
+                del slownik[cid]
+
+
+def _po_retencji(rekord: Dict[str, str], teraz: datetime) -> bool:
+    try:
+        return czas_iso(rekord.get("zachowaj_do")) < teraz
+    except ValueError:
+        return False  # rekord bez czytelnej daty zostaje - lepiej dłużej niż krócej
+
+
+def wczytaj_stan(sciezka: Path) -> Stan:
+    if not sciezka.exists():
+        raise BladStanu(
+            f"brak pliku stanu {sciezka}. Pierwszą inicjalizację wykonuje uprawniona obsługa "
+            "poleceniem 'inicjalizuj'. Utraty stanu nie traktuje się jak pierwszej instalacji."
+        )
+    try:
+        return Stan.z_json(json.loads(sciezka.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as blad:
+        raise BladStanu(f"plik stanu {sciezka} nieczytelny ({blad}) - odtworzenie wymaga decyzji obsługi") from None
+
+
+def zapisz_stan(stan: Stan, sciezka: Path) -> None:
+    # Sekwencja, ETag i historia muszą przetrwać restart. Zapis tymczasowy leży obok pliku docelowego.
+    """Zapis atomowy: plik tymczasowy, fsync, rename, fsync katalogu."""
+    tymczasowy = sciezka.with_name(sciezka.name + ".tmp")
+    dane = json.dumps(stan.do_json(), ensure_ascii=False, indent=1, sort_keys=True).encode("utf-8")
+    with open(tymczasowy, "wb") as plik:
+        plik.write(dane)
+        plik.flush()
+        os.fsync(plik.fileno())
+    os.replace(tymczasowy, sciezka)
+    try:
+        deskryptor = os.open(str(sciezka.parent), os.O_RDONLY)
+        try:
+            os.fsync(deskryptor)
+        finally:
+            os.close(deskryptor)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 6. Ocena feedu - czysta funkcja, bez sieci i bez sterowania
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Ocena:
+    przyjety: bool
+    powod: str
+    do_uruchomienia: List[dict] = field(default_factory=list)
+    oczekujace: List[dict] = field(default_factory=list)
+    anulowane: List[str] = field(default_factory=list)
+    przetworzone_anulowania: List[str] = field(default_factory=list)
+    po_oknie: List[str] = field(default_factory=list)
+    pominiete: List[Tuple[str, str]] = field(default_factory=list)
+    zachowaj_do: Optional[datetime] = None
+
+
+def _int(wartosc: Any) -> bool:
+    return isinstance(wartosc, int) and not isinstance(wartosc, bool)
+
+
+def _okno(komenda: dict) -> Tuple[datetime, datetime]:
+    return czas_iso(komenda["actionNotBefore"]), czas_iso(komenda["actionNotAfter"])
+
+
+def _horyzont_retencji(feed: dict) -> datetime:
+    """max(feedExpiresAt, actionNotAfter, eventWindow.expiresAt) + 24 h (IOT-CONF-024)."""
+    znaczniki = [feed.get("feedExpiresAt")]
+    znaczniki += [k.get("actionNotAfter") for k in feed.get("activeCommands", []) if isinstance(k, dict)]
+    znaczniki += [z.get("expiresAt") for z in feed.get("eventWindow", []) if isinstance(z, dict)]
+    czasy = []
+    for znacznik in znaczniki:
+        try:
+            czasy.append(czas_iso(znacznik))
+        except ValueError:
+            continue
+    return max(czasy) + RETENCJA
+
+
+def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Ocena:
+    """Weryfikuje feed i kwalifikuje komendy. Kolejność: reference-client.md."""
+    if not isinstance(feed, dict):
+        return Ocena(False, "niepoprawny_json")
+    brak = [p for p in WYMAGANE_POLA_FEEDU if p not in feed]
+    if brak:
+        return Ocena(False, "brak_pol:" + ",".join(brak))
+    if feed["profile"] != PROFIL:
+        return Ocena(False, f"inny_profil:{feed['profile']}")
+    if feed["environment"] != konf.srodowisko:
+        return Ocena(False, f"inne_srodowisko:{feed['environment']}")
+    if feed["profileVersion"] not in konf.wersje_profilu:
+        return Ocena(False, f"nieobslugiwana_wersja_profilu:{feed['profileVersion']}")
+    if feed["dictionaryVersion"] not in konf.wersje_slownika:
+        return Ocena(False, f"nieobslugiwana_wersja_slownika:{feed['dictionaryVersion']}")
+    if not isinstance(feed["activeCommands"], list) or not isinstance(feed["eventWindow"], list):
+        return Ocena(False, "zla_struktura")
+    sekwencja = feed["sequence"]
+    if not _int(sekwencja) or sekwencja < 0:
+        return Ocena(False, "zla_sekwencja")
+    try:
+        wygasa = czas_iso(feed["feedExpiresAt"])
+        wygenerowano = czas_iso(feed["generatedAt"])
+    except ValueError:
+        return Ocena(False, "zly_format_czasu")
+    if teraz >= wygasa:
+        return Ocena(False, "feed_wygasl")
+    if wygenerowano - teraz > timedelta(seconds=konf.max_rozjazd_zegara_s):
+        return Ocena(False, "feed_z_przyszlosci_sprawdz_zegar")
+    if sekwencja == stan.ostatnia_sekwencja:
+        return Ocena(False, "kopia_bez_zmian")
+    if sekwencja < stan.ostatnia_sekwencja:
+        return Ocena(False, "sekwencja_starsza_niz_zapisana")
+    podpis_ok, przyczyna = sprawdz_podpis(feed, konf.aktywne_klucze(teraz))
+    if not podpis_ok:
+        return Ocena(False, przyczyna)
+
+    # Dopiero po pełnej weryfikacji: kwalifikacja komend.
+    ocena = Ocena(True, "ok", zachowaj_do=_horyzont_retencji(feed))
+    komendy = [k for k in feed["activeCommands"] if isinstance(k, dict)]
+    komendy.sort(key=lambda k: k["commandSequence"] if _int(k.get("commandSequence")) else float("inf"))
+
+    def pomin(komenda: dict, powod: str) -> None:
+        ocena.pominiete.append((str(komenda.get("iotCommandId", "?")), powod))
+
+    def podstawa(komenda: dict) -> Optional[str]:
+        """Sprawdzenia wspólne. Zwraca przyczynę pominięcia albo None."""
+        brak_pol = [p for p in WYMAGANE_POLA_KOMENDY if p not in komenda]
+        if brak_pol or not isinstance(komenda["iotCommandId"], str) or not komenda["iotCommandId"]:
+            return "komenda_niekompletna"
+        if komenda["targetDeviceClass"] != konf.klasa_urzadzenia:
+            return f"inna_klasa:{komenda['targetDeviceClass']}"
+        if (komenda["commandType"], komenda["signalCode"]) not in PARY_KOMEND:
+            return f"nieznana_para:{komenda['commandType']}/{komenda['signalCode']}"
+        try:
+            _okno(komenda)
+        except ValueError:
+            return "zly_format_okna"
+        return None
+
+    # Najpierw anulowania oczekujących startów. Używamy replacesCommandIds także wtedy,
+    # gdy START pojawił się razem z CANCEL_PENDING w tej samej podpisanej kopii.
+    anulowane_teraz = set()
+    for komenda in komendy:
+        if komenda.get("commandType") != CANCEL_PENDING:
+            continue
+        cid = komenda.get("iotCommandId")
+        if cid in stan.komendy:
+            continue
+        powod = podstawa(komenda)
+        if powod:
+            pomin(komenda, powod)
+            continue
+        poczatek, koniec = _okno(komenda)
+        if teraz < poczatek or teraz > koniec:
+            pomin(komenda, "anulowanie_poza_oknem")
+            continue
+        zastepowane = komenda["replacesCommandIds"]
+        for rid in zastepowane if isinstance(zastepowane, list) else []:
+            if not isinstance(rid, str) or rid in stan.komendy:
+                continue  # nieznany albo już rozstrzygnięty START: no-op (IOT-CONF-032/034)
+            anulowane_teraz.add(rid)
+            if rid in stan.oczekujace or any(k.get("iotCommandId") == rid for k in komendy):
+                if rid not in ocena.anulowane:
+                    ocena.anulowane.append(rid)
+        ocena.przetworzone_anulowania.append(cid)
+
+    for komenda in komendy:
+        if komenda.get("commandType") == CANCEL_PENDING:
+            continue
+        cid = komenda.get("iotCommandId")
+        if cid in stan.komendy or cid in anulowane_teraz:
+            continue
+        powod = podstawa(komenda)
+        if powod:
+            pomin(komenda, powod)
+            continue
+        if komenda["capStatus"] != "Actual":
+            pomin(komenda, f"capStatus:{komenda['capStatus']}")
+            continue
+        if komenda["state"] != "Published":
+            pomin(komenda, f"state:{komenda['state']}")
+            continue
+        if not komenda_obejmuje(komenda, konf.terc):
+            pomin(komenda, "poza_obszarem")
+            continue
+        poczatek, koniec = _okno(komenda)
+        if teraz < poczatek:
+            ocena.oczekujace.append(komenda)  # ocena ponowna w kolejnej, świeżej kopii
+        elif teraz > koniec:
+            ocena.po_oknie.append(cid)  # granica włącznie: równo actionNotAfter jeszcze wykonuje
+        else:
+            ocena.do_uruchomienia.append(komenda)
+    return ocena
+
+
+# ---------------------------------------------------------------------------
+# 7. Wyjścia do syreny
+# ---------------------------------------------------------------------------
+
+class WyjscieWylaczone:
+    """Tryb obserwacji: wyjścia nie są nigdy sterowane."""
+
+    def start(self, cid: str, sygnal: str) -> None:
+        raise RuntimeError("wyjścia wyłączone (tryb obserwacji)")
+
+    def stop(self, cid: str) -> None:
+        return None
+
+
+class WyjscieSymulacja:
+    """Tylko zapis w dzienniku - do prób logiki bez syreny."""
+
+    def start(self, cid: str, sygnal: str) -> None:
+        log.warning("zdarzenie=SYMULACJA_START komenda=%s sygnal=%s", cid, sygnal)
+
+    def stop(self, cid: str) -> None:
+        log.warning("zdarzenie=SYMULACJA_STOP komenda=%s", cid)
+
+
+class WyjsciePolecenie:
+    """Uruchamia program integratora (bez powłoki). Kod wyjścia 0 = sukces.
+
+    Program dostaje zmienne IOT_COMMAND_ID i IOT_SIGNAL_CODE. Przykład: skrypt, który
+    zwiera przekaźnik na wejściu programu alarmu modulowanego sterownika syreny.
+    """
+
+    def __init__(self, start: List[str], stop: List[str], timeout_s: float = 10.0):
+        self._start, self._stop, self._timeout = list(start), list(stop), timeout_s
+
+    def _wykonaj(self, argv: List[str], cid: str, sygnal: str) -> None:
+        # To granica adaptera dostawcy. Program i argumenty pochodzą z konfiguracji punktu.
+        srodowisko = dict(os.environ, IOT_COMMAND_ID=cid, IOT_SIGNAL_CODE=sygnal)
+        wynik = subprocess.run(
+            argv, env=srodowisko, stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=self._timeout, check=False,
+        )
+        if wynik.returncode != 0:
+            raise RuntimeError(
+                f"{argv[0]} zakończył się kodem {wynik.returncode}: "
+                f"{wynik.stderr.decode('utf-8', 'replace').strip()[:200]}"
+            )
+
+    def start(self, cid: str, sygnal: str) -> None:
+        self._wykonaj(self._start, cid, sygnal)
+
+    def stop(self, cid: str) -> None:
+        self._wykonaj(self._stop, cid, "")
+
+
+def zbuduj_wyjscie(opis: Dict[str, Any]):
+    if opis.get("typ") == "polecenie":
+        return WyjsciePolecenie(opis["start"], opis["stop"], float(opis.get("timeout_s", 10)))
+    return WyjscieSymulacja()
+
+
+class SterownikSyreny:
+    """Pilnuje czasu sygnału zegarem monotonicznym i zawsze wywołuje stop."""
+
+    def __init__(self, wyjscie, czas_s: float, timer_factory=threading.Timer,
+                 po_zakonczeniu: Optional[Callable[[str, bool, Optional[Exception]], None]] = None):
+        self._wyjscie = wyjscie
+        self._czas = czas_s
+        self._timer_factory = timer_factory
+        self._po_zakonczeniu = po_zakonczeniu
+        self._blokada = threading.Lock()
+        self._aktywna: Optional[str] = None
+        self._timer = None
+
+    def aktywna(self) -> Optional[str]:
+        with self._blokada:
+            return self._aktywna
+
+    def uruchom(self, cid: str, sygnal: str) -> None:
+        with self._blokada:
+            if self._aktywna:
+                raise RuntimeError(f"syrena już aktywna ({self._aktywna})")
+            try:
+                self._wyjscie.start(cid, sygnal)
+            except Exception:
+                try:
+                    self._wyjscie.stop(cid)  # stan bezpieczny po nieudanym starcie
+                except Exception:
+                    log.exception("zdarzenie=BLAD_STOP_PO_NIEUDANYM_STARCIE komenda=%s", cid)
+                raise
+            self._aktywna = cid
+            timer = self._timer_factory(self._czas, self._koniec, args=(cid,))
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def _koniec(self, cid: str) -> None:
+        blad = None
+        try:
+            self._wyjscie.stop(cid)
+        except Exception as wyjatek:  # noqa: BLE001 - każdy błąd zakończenia musi być widoczny
+            blad = wyjatek
+            log.error("zdarzenie=BLAD_ZAKONCZENIA komenda=%s blad=%s", cid, wyjatek)
+        with self._blokada:
+            if self._aktywna == cid:
+                self._aktywna, self._timer = None, None
+        if self._po_zakonczeniu:
+            self._po_zakonczeniu(cid, blad is None, blad)
+
+    def stan_bezpieczny(self) -> Optional[str]:
+        """Wyłącza wyjście (start usługi, zamknięcie). Zwraca ID przerwanej komendy."""
+        with self._blokada:
+            timer, cid = self._timer, self._aktywna
+            self._timer, self._aktywna = None, None
+        if timer:
+            timer.cancel()
+        try:
+            self._wyjscie.stop(cid or "-")
+        except Exception:
+            log.exception("zdarzenie=BLAD_STANU_BEZPIECZNEGO")
+        return cid
+
+
+# ---------------------------------------------------------------------------
+# 8. Transport HTTPS
+# ---------------------------------------------------------------------------
+
+class BladSieci(Exception):
+    pass
+
+
+@dataclass
+class Odpowiedz:
+    status: int
+    naglowki: Dict[str, str]
+    cialo: bytes
+
+
+class _BezPrzekierowan(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # przekierowanie = błąd konfiguracji
+        return None
+
+
+_OTWIERACZ = urllib.request.build_opener(
+    _BezPrzekierowan(), urllib.request.HTTPSHandler(context=ssl.create_default_context())
+)
+
+
+def _rozpakuj(cialo: bytes, kodowanie: str) -> bytes:
+    kodowanie = kodowanie.strip().lower()
+    if kodowanie in ("", "identity"):
+        return cialo
+    if kodowanie == "gzip":
+        dekompresor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        wynik = dekompresor.decompress(cialo, MAKS_ODPOWIEDZ + 1)
+        if len(wynik) > MAKS_ODPOWIEDZ or dekompresor.unconsumed_tail:
+            raise BladSieci("odpowiedź po rozpakowaniu przekracza limit")
+        return wynik
+    raise BladSieci(f"nieobsługiwane kodowanie odpowiedzi: {kodowanie}")
+
+
+def pobierz(url: str, naglowki: Dict[str, str], timeout: float) -> Odpowiedz:
+    """GET z weryfikacją TLS (domyślny magazyn certyfikatów), bez przekierowań."""
+    zadanie = urllib.request.Request(url, headers=naglowki, method="GET")
+    try:
+        with _OTWIERACZ.open(zadanie, timeout=timeout) as odpowiedz:
+            status, hdr, cialo = odpowiedz.status, odpowiedz.headers, odpowiedz.read(MAKS_ODPOWIEDZ + 1)
+    except urllib.error.HTTPError as blad:
+        status, hdr = blad.code, blad.headers
+        with blad:
+            cialo = blad.read(MAKS_ODPOWIEDZ + 1) if blad.fp else b""
+    except (urllib.error.URLError, OSError, ssl.SSLError) as blad:
+        raise BladSieci(f"{type(blad).__name__}: {getattr(blad, 'reason', blad)}") from None
+    if len(cialo) > MAKS_ODPOWIEDZ:
+        raise BladSieci("odpowiedź przekracza limit rozmiaru")
+    naglowki_odp = {k.lower(): v for k, v in (hdr.items() if hdr else [])}
+    return Odpowiedz(status, naglowki_odp, _rozpakuj(cialo, naglowki_odp.get("content-encoding", "")))
+
+
+def naglowki_zadania(etag: Optional[str] = None) -> Dict[str, str]:
+    naglowki = {"Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": USER_AGENT}
+    if etag:
+        naglowki["If-None-Match"] = etag
+    return naglowki
+
+
+def _retry_after(wartosc: Optional[str], teraz: datetime) -> Optional[float]:
+    if not wartosc:
+        return None
+    wartosc = wartosc.strip()
+    if wartosc.isdigit():
+        return min(float(wartosc), MAKS_RETRY_AFTER_S)
+    try:
+        return min(max(0.0, (email.utils.parsedate_to_datetime(wartosc) - teraz).total_seconds()),
+                   MAKS_RETRY_AFTER_S)
+    except (TypeError, ValueError):
+        return None
+
+
+def rozjazd_zegara(odpowiedz: Odpowiedz, teraz: datetime) -> Optional[float]:
+    """Różnica zegara lokalnego i nagłówka Date serwera w sekundach (None, gdy brak)."""
+    try:
+        data = email.utils.parsedate_to_datetime(odpowiedz.naglowki["date"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (teraz - data).total_seconds()
+
+
+def _jest_json(odpowiedz: Odpowiedz) -> bool:
+    return odpowiedz.naglowki.get("content-type", "").split(";")[0].strip().lower() == "application/json"
+
+
+# ---------------------------------------------------------------------------
+# 9. Odbiornik - pętla pobierania i wykonania
+# ---------------------------------------------------------------------------
+
+class Odbiornik:
+    def __init__(self, konf: Konfiguracja, *, transport: Callable[..., Odpowiedz] = pobierz,
+                 teraz: Callable[[], datetime] = teraz_utc, wyjscie=None,
+                 timer_factory=threading.Timer, czas_sygnalu_s: float = CZAS_SYGNALU_S,
+                 losowosc: Callable[[], float] = random.random):
+        self.konf = konf
+        self.transport = transport
+        self.teraz = teraz
+        self._losowosc = losowosc
+        self._blokada = threading.RLock()
+        self.stan = wczytaj_stan(konf.plik_stanu)
+        if konf.tryb == "wykonanie":
+            wyjscie = wyjscie if wyjscie is not None else zbuduj_wyjscie(konf.wyjscie)
+        else:
+            wyjscie = WyjscieWylaczone()
+        self.syrena = SterownikSyreny(wyjscie, czas_sygnalu_s, timer_factory, self._po_zakonczeniu)
+        self._bledy = 0
+        self._zalogowane: set = set()
+
+    # -- stan ---------------------------------------------------------------
+    def _zapisz(self) -> None:
+        zapisz_stan(self.stan, self.konf.plik_stanu)
+
+    def _rekord(self, decyzja: str, zachowaj_do: datetime, **dodatkowe: str) -> Dict[str, str]:
+        rekord = {"decyzja": decyzja, "czas": iso(self.teraz()), "zachowaj_do": iso(zachowaj_do)}
+        rekord.update(dodatkowe)
+        return rekord
+
+    def przygotuj(self) -> None:
+        """Po starcie: niepewny wynik nie jest sukcesem i nie jest ponawiany; wyjście wyłączone."""
+        with self._blokada:
+            zmiana = False
+            for cid, rekord in self.stan.komendy.items():
+                if rekord.get("decyzja") in ("w_trakcie", "uruchomiono"):
+                    rekord["decyzja"] = "wynik_nieznany"
+                    zmiana = True
+                    log.warning("zdarzenie=WYNIK_NIEZNANY komenda=%s (przerwana praca; bez ponownej emisji)", cid)
+            if zmiana:
+                self._zapisz()
+        self.syrena.stan_bezpieczny()
+
+    def zamknij(self) -> None:
+        przerwana = self.syrena.stan_bezpieczny()
+        if przerwana:
+            with self._blokada:
+                rekord = self.stan.komendy.get(przerwana)
+                if rekord:
+                    rekord["decyzja"] = "przerwano_przy_zamknieciu"
+                    self._zapisz()
+            log.warning("zdarzenie=SYGNAL_PRZERWANY komenda=%s (zamknięcie usługi)", przerwana)
+
+    def _po_zakonczeniu(self, cid: str, sukces: bool, blad: Optional[Exception]) -> None:
+        with self._blokada:
+            rekord = self.stan.komendy.get(cid)
+            if rekord:
+                rekord["decyzja"] = "zakonczono" if sukces else "blad_zakonczenia"
+                rekord["zakonczono"] = iso(self.teraz())
+                if blad:
+                    rekord["blad"] = str(blad)[:200]
+                self._zapisz()
+        log.warning("zdarzenie=%s komenda=%s", "KONIEC_SYGNALU" if sukces else "BLAD_ZAKONCZENIA", cid)
+
+    # -- jeden cykl -----------------------------------------------------------
+    def jeden_cykl(self) -> float:
+        """Pobiera i przetwarza feed raz. Zwraca czas do następnego pobrania [s]."""
+        # Ten punkt czasu decyduje o wysłaniu ETag. Ponowne użycie go do oceny po GET jest
+        # ograniczeniem wersji referencyjnej opisanym w ../WERYFIKACJA.md.
+        teraz = self.teraz()
+        etag = None
+        try:
+            if self.stan.ostatni_etag and self.stan.feed_wygasa and teraz < czas_iso(self.stan.feed_wygasa):
+                etag = self.stan.ostatni_etag  # wygasłej kopii nie odświeża się warunkowo
+        except ValueError:
+            etag = None
+        try:
+            odp = self.transport(self.konf.adres(SCIEZKA_FEED), naglowki_zadania(etag), self.konf.timeout_s)
+        except BladSieci as blad:
+            return self._awaria("blad_sieci", str(blad))
+
+        if odp.status == 304:
+            log.debug("zdarzenie=HTTP_304 bez nowej treści")
+            self._bledy = 0
+            return self.konf.okres_s
+        if odp.status == 429:
+            czekaj = _retry_after(odp.naglowki.get("retry-after"), teraz) or self.konf.okres_s
+            log.warning("zdarzenie=HTTP_429 retry_after=%.0f s - sprawdź liczbę urządzeń za wspólnym adresem", czekaj)
+            return max(czekaj, self.konf.okres_s)
+        if odp.status >= 500:
+            return self._awaria(f"http_{odp.status}", "serwer niedostępny; stare kopie nie są wykonywane")
+        if odp.status == 406:
+            return self._awaria("http_406", "serwer odrzucił format - sprawdź nagłówek Accept")
+        if odp.status != 200:
+            return self._awaria(f"http_{odp.status}", "błąd dostępu albo konfiguracji adresu")
+        if not _jest_json(odp):
+            return self._awaria("nie_json", f"Content-Type={odp.naglowki.get('content-type')} (strona logowania? proxy?)")
+
+        rozjazd = rozjazd_zegara(odp, teraz)
+        if rozjazd is not None and abs(rozjazd) > self.konf.max_rozjazd_zegara_s:
+            log.error("zdarzenie=ZEGAR_NIEWIARYGODNY rozjazd=%.0f s - nowe wykonania zablokowane, sprawdź NTP", rozjazd)
+            return self.konf.okres_s
+
+        try:
+            feed = wczytaj_json(odp.cialo)
+        except ValueError as blad:
+            return self._awaria("zly_json", str(blad))
+
+        with self._blokada:
+            ocena = ocen_feed(feed, self.stan, self.konf, teraz)
+        self._bledy = 0
+        if not ocena.przyjety:
+            poziom = logging.DEBUG if ocena.powod == "kopia_bez_zmian" else logging.WARNING
+            log.log(poziom, "zdarzenie=FEED_ODRZUCONY powod=%s sekwencja=%s", ocena.powod,
+                    feed.get("sequence") if isinstance(feed, dict) else "?")
+            return self.konf.okres_s
+        self._zastosuj(ocena, feed, odp.naglowki.get("etag"))
+        return self.konf.okres_s
+
+    def _awaria(self, powod: str, opis: str) -> float:
+        indeks = min(self._bledy, len(ODSTEPY_AWARYJNE_S) - 1)
+        self._bledy += 1
+        czekaj = max(self.konf.okres_s, ODSTEPY_AWARYJNE_S[indeks]) * (0.9 + 0.2 * self._losowosc())
+        log.error("zdarzenie=BLAD_KANALU powod=%s opis=%s ponowienie_za=%.0f s", powod, opis, czekaj)
+        return czekaj
+
+    def _loguj_raz(self, cid: str, powod: str) -> None:
+        if (cid, powod) in self._zalogowane:
+            return
+        if len(self._zalogowane) > 10000:
+            self._zalogowane.clear()
+        self._zalogowane.add((cid, powod))
+        log.info("zdarzenie=KOMENDA_POMINIETA komenda=%s powod=%s", cid, powod)
+
+    def _zastosuj(self, ocena: Ocena, feed: dict, etag: Optional[str]) -> None:
+        horyzont = ocena.zachowaj_do or (self.teraz() + RETENCJA)
+        with self._blokada:
+            stan = self.stan
+            for cid in ocena.anulowane:
+                stan.oczekujace.pop(cid, None)
+                stan.komendy[cid] = self._rekord("anulowana", horyzont)
+                log.warning("zdarzenie=START_ANULOWANY komenda=%s (CANCEL_PENDING przed startem)", cid)
+            for cid in ocena.przetworzone_anulowania:
+                stan.komendy[cid] = self._rekord("anulowanie_przetworzone", horyzont)
+            for cid in ocena.po_oknie:
+                stan.oczekujace.pop(cid, None)
+                stan.komendy[cid] = self._rekord("po_oknie", horyzont)
+                log.warning("zdarzenie=KOMENDA_PO_OKNIE komenda=%s (za późno na start - brak wykonania)", cid)
+            for komenda in ocena.oczekujace:
+                cid = komenda["iotCommandId"]
+                if cid not in stan.oczekujace:
+                    log.info("zdarzenie=KOMENDA_OCZEKUJE komenda=%s od=%s", cid, komenda["actionNotBefore"])
+                stan.oczekujace[cid] = self._rekord("oczekuje", horyzont,
+                                                    actionNotBefore=komenda["actionNotBefore"])
+            for cid, powod in ocena.pominiete:
+                self._loguj_raz(cid, powod)
+            stan.ostatnia_sekwencja = feed["sequence"]
+            stan.ostatni_etag = etag
+            stan.feed_wygasa = feed["feedExpiresAt"]
+            stan.przytnij(self.teraz())
+            self._zapisz()  # jeden trwały zapis: przyjęcie feedu i decyzje
+        log.debug("zdarzenie=FEED_PRZYJETY sekwencja=%s komend=%d", feed["sequence"], len(feed["activeCommands"]))
+        for komenda in ocena.do_uruchomienia:
+            self._wykonaj(komenda, horyzont)
+
+    def _wykonaj(self, komenda: dict, horyzont: datetime) -> None:
+        cid, sygnal = komenda["iotCommandId"], komenda["signalCode"]
+        with self._blokada:
+            stan = self.stan
+            if self.konf.tryb != "wykonanie":
+                if cid not in stan.obserwacje:
+                    stan.obserwacje[cid] = self._rekord("zakwalifikowana_w_obserwacji", horyzont, sygnal=sygnal)
+                    self._zapisz()
+                    log.warning("zdarzenie=OBSERWACJA komenda=%s sygnal=%s - zakwalifikowana, wyjścia wyłączone",
+                                cid, sygnal)
+                return
+            aktywna = self.syrena.aktywna()
+            if aktywna:
+                stan.oczekujace.pop(cid, None)
+                stan.komendy[cid] = self._rekord("zbieg_z_aktywnym_sygnalem", horyzont, aktywna=aktywna)
+                self._zapisz()
+                log.warning("zdarzenie=ZBIEG_KOMEND komenda=%s aktywna=%s - sygnał nie jest przedłużany", cid, aktywna)
+                return
+            # Najpierw zapisujemy próbę pod iotCommandId. Gdy wynik zaginie podczas awarii,
+            # po restarcie zostaje ślad próby bez ponownego wywołania wyjścia.
+            stan.oczekujace.pop(cid, None)
+            stan.komendy[cid] = self._rekord("w_trakcie", horyzont, sygnal=sygnal)
+            self._zapisz()
+            log.warning("zdarzenie=START_SYRENY komenda=%s sygnal=%s obszar=%s", cid, sygnal,
+                        komenda.get("area", {}).get("areaDesc", ""))
+            try:
+                self.syrena.uruchom(cid, sygnal)
+            except Exception as blad:  # noqa: BLE001
+                stan.komendy[cid]["decyzja"] = "blad_sterowania"
+                stan.komendy[cid]["blad"] = str(blad)[:200]
+                self._zapisz()
+                log.error("zdarzenie=BLAD_STEROWANIA komenda=%s blad=%s (bez automatycznego ponowienia)", cid, blad)
+                return
+            if stan.komendy[cid]["decyzja"] == "w_trakcie":
+                stan.komendy[cid]["decyzja"] = "uruchomiono"
+                self._zapisz()
+
+    # -- praca ciągła ----------------------------------------------------------
+    def petla(self, stop: threading.Event) -> None:
+        """Początki pobrań co okres_s; faza losowa, żeby urządzenia nie pytały równocześnie."""
+        nastepny = time.monotonic() + self._losowosc() * self.konf.okres_s
+        while not stop.is_set():
+            pozostalo = nastepny - time.monotonic()
+            if pozostalo > 0:
+                stop.wait(pozostalo)
+                continue
+            poczatek = time.monotonic()
+            try:
+                opoznienie = self.jeden_cykl()
+            except Exception:  # noqa: BLE001 - błąd jednego cyklu nie może zatrzymać odbiornika
+                log.exception("zdarzenie=BLAD_CYKLU")
+                opoznienie = self._awaria("wyjatek", "szczegóły powyżej")
+            nastepny = poczatek + opoznienie
+
+
+# ---------------------------------------------------------------------------
+# 10. Polecenia
+# ---------------------------------------------------------------------------
+
+def _pobierz_json(url: str, timeout: float, transport=pobierz) -> Tuple[Odpowiedz, Any]:
+    odp = transport(url, naglowki_zadania(), timeout)
+    if odp.status != 200 or not _jest_json(odp):
+        raise BladSieci(f"{url}: HTTP {odp.status}, Content-Type={odp.naglowki.get('content-type')}")
+    return odp, wczytaj_json(odp.cialo)
+
+
+def polecenie_klucz(serwer: str, zapisz_do: Optional[Path], transport=pobierz,
+                    teraz: Callable[[], datetime] = teraz_utc) -> int:
+    _, dane = _pobierz_json(serwer + SCIEZKA_KLUCZ, 10, transport)
+    print(f"Serwer: {serwer}  środowisko: {dane.get('environment')}  algorytm: {dane.get('alg')}")
+    wpisy = [("bieżący", dane.get("current"))] + [("poprzedni", w) for w in dane.get("previous") or []]
+    kod = 0
+    for rola, wpis in wpisy:
+        if not isinstance(wpis, dict):
+            continue
+        try:
+            klucz = wczytaj_klucz_pem(wpis["publicKeyPem"].encode("ascii"))
+            odcisk = odcisk_klucza(klucz)
+        except (KeyError, ValueError, AttributeError) as blad:
+            print(f"  [{rola}] {wpis.get('kid')}: materiał nieczytelny ({blad})")
+            kod = 1
+            continue
+        zgodny = odcisk == str(wpis.get("fingerprintSha256", "")).lower()
+        wycofany = False
+        if wpis.get("retiresAt"):
+            try:
+                wycofany = _data_waznosci(wpis["retiresAt"]) <= teraz()
+            except BladKonfiguracji:
+                pass
+        print(f"  [{rola}] kid={wpis.get('kid')} aktywowany={wpis.get('activatedAt')} "
+              f"wycofanie={wpis.get('retiresAt') or '-'}{'  (WYCOFANY - nie dodawać)' if wycofany else ''}")
+        print(f"      odcisk SHA-256 SPKI DER: {odcisk} "
+              f"({'zgodny z deklarowanym' if zgodny else 'NIEZGODNY z deklarowanym'})")
+        if not zgodny:
+            kod = 1
+        if zapisz_do and not wycofany:
+            zapisz_do.mkdir(parents=True, exist_ok=True)
+            plik = zapisz_do / f"{wpis.get('kid')}.pem"
+            plik.write_text(wpis["publicKeyPem"].strip() + "\n", encoding="ascii")
+            print(f"      zapisano: {plik}")
+    print("\nPrzed wpisaniem klucza do konfiguracji potwierdź odcisk POZA tym kanałem "
+          "(administrator KG PSP / koordynator SOIA). Odpowiedź serwera nie jest zatwierdzeniem.")
+    return kod
+
+
+def polecenie_sprawdz(konf: Konfiguracja, transport=pobierz, teraz: Callable[[], datetime] = teraz_utc) -> int:
+    wyniki: List[bool] = []
+
+    def wynik(ok: bool, opis: str) -> None:
+        wyniki.append(ok)
+        print(("[ OK ] " if ok else "[BŁĄD] ") + opis)
+
+    try:
+        _, profil = _pobierz_json(konf.adres(SCIEZKA_PROFIL), konf.timeout_s, transport)
+        wynik(profil.get("profile") == PROFIL and profil.get("profileVersion") in konf.wersje_profilu,
+              f"profil {profil.get('profile')} {profil.get('profileVersion')} (akceptowane: {konf.wersje_profilu})")
+        wynik(konf.klasa_urzadzenia in (profil.get("deviceClasses") or []),
+              f"klasa {konf.klasa_urzadzenia} w profilu: {profil.get('deviceClasses')}")
+        _, slowniki = _pobierz_json(konf.adres(SCIEZKA_SLOWNIKI), konf.timeout_s, transport)
+        wynik(slowniki.get("dictionaryVersion") in konf.wersje_slownika,
+              f"słownik {slowniki.get('dictionaryVersion')} (akceptowane: {konf.wersje_slownika})")
+        _, klucze = _pobierz_json(konf.adres(SCIEZKA_KLUCZ), konf.timeout_s, transport)
+        biezacy = (klucze.get("current") or {}).get("kid")
+        wynik(biezacy in konf.aktywne_klucze(teraz()),
+              f"serwer podpisuje kluczem {biezacy}; w konfiguracji: {[k.kid for k in konf.klucze]}")
+    except (BladSieci, ValueError, AttributeError) as blad:
+        wynik(False, f"odczyt metadanych: {blad}")
+
+    try:
+        odp = transport(konf.adres(SCIEZKA_FEED), naglowki_zadania(), konf.timeout_s)
+    except BladSieci as blad:
+        wynik(False, f"pobranie feedu: {blad}")
+        return 1
+    wynik(odp.status == 200 and _jest_json(odp), f"feed: HTTP {odp.status}, {odp.naglowki.get('content-type')}")
+    if odp.status != 200:
+        return 1
+    chwila = teraz()
+    rozjazd = rozjazd_zegara(odp, chwila)
+    wynik(rozjazd is not None and abs(rozjazd) <= konf.max_rozjazd_zegara_s,
+          f"zegar urządzenia względem nagłówka Date: {rozjazd if rozjazd is None else round(rozjazd, 1)} s")
+    try:
+        feed = wczytaj_json(odp.cialo)
+    except ValueError as blad:
+        wynik(False, f"JSON feedu: {blad}")
+        return 1
+    ocena = ocen_feed(feed, Stan(), konf, chwila)
+    wynik(ocena.przyjety, f"weryfikacja feedu (profil, środowisko, wersje, czas, podpis): {ocena.powod}")
+    if ocena.przyjety:
+        print(f"       sekwencja={feed['sequence']} wygenerowano={feed['generatedAt']} "
+              f"ważny_do={feed['feedExpiresAt']} kid={feed['signature'].get('kid')}")
+        print(f"       activeCommands={len(feed['activeCommands'])} eventWindow={len(feed['eventWindow'])}")
+        for komenda in ocena.do_uruchomienia:
+            print(f"       KWALIFIKUJE SIĘ DO WYKONANIA: {komenda['iotCommandId']}")
+        for komenda in ocena.oczekujace:
+            print(f"       oczekuje na okno: {komenda['iotCommandId']}")
+        for cid, powod in ocena.pominiete:
+            print(f"       pominięta: {cid} ({powod})")
+    print(f"TERC urządzenia: {konf.terc}  tryb: {konf.tryb}")
+    return 0 if all(wyniki) else 1
+
+
+def polecenie_inicjalizuj(konf: Konfiguracja, wymus: bool, transport=pobierz,
+                          teraz: Callable[[], datetime] = teraz_utc) -> int:
+    # Pierwszy odczyt wyznacza punkt startowy historii. Komendy obecne w kopii są zastane.
+    sciezka = konf.plik_stanu
+    poprzedni = None
+    if sciezka.exists():
+        if not wymus:
+            print(f"Plik stanu {sciezka} już istnieje. Ponowna inicjalizacja wymaga --wymus "
+                  "i decyzji uprawnionej obsługi.", file=sys.stderr)
+            return 2
+        try:
+            poprzedni = wczytaj_stan(sciezka)
+        except BladStanu as blad:
+            log.warning("Poprzedni stan nieczytelny (%s) - historia zostanie odtworzona z bieżącego feedu", blad)
+        kopia = sciezka.with_name(f"{sciezka.name}.bak-{teraz().strftime('%Y%m%dT%H%M%SZ')}")
+        os.replace(sciezka, kopia)
+        print(f"Poprzedni plik stanu przeniesiono do {kopia}")
+    odp = transport(konf.adres(SCIEZKA_FEED), naglowki_zadania(), konf.timeout_s)
+    if odp.status != 200 or not _jest_json(odp):
+        print(f"Nie można pobrać feedu: HTTP {odp.status}", file=sys.stderr)
+        return 1
+    feed = wczytaj_json(odp.cialo)
+    chwila = teraz()
+    ocena = ocen_feed(feed, Stan(), konf, chwila)
+    if not ocena.przyjety:
+        print(f"Feed odrzucony ({ocena.powod}) - stan nie został utworzony", file=sys.stderr)
+        return 1
+    stan = poprzedni or Stan()
+    stan.utworzono = stan.utworzono or iso(chwila)
+    stan.ostatnia_sekwencja = max(stan.ostatnia_sekwencja, feed["sequence"])  # nigdy nie maleje
+    stan.ostatni_etag = odp.naglowki.get("etag")
+    stan.feed_wygasa = feed["feedExpiresAt"]
+    horyzont = ocena.zachowaj_do or chwila + RETENCJA
+    zastane = 0
+    for komenda in feed["activeCommands"]:
+        cid = komenda.get("iotCommandId") if isinstance(komenda, dict) else None
+        if isinstance(cid, str) and cid not in stan.komendy:
+            stan.komendy[cid] = {"decyzja": "zastana_przy_inicjalizacji", "czas": iso(chwila),
+                                 "zachowaj_do": iso(horyzont)}
+            zastane += 1
+    zapisz_stan(stan, sciezka)
+    print(f"Utworzono stan {sciezka}: sekwencja={stan.ostatnia_sekwencja}, "
+          f"komendy zastane (nie zostaną wykonane)={zastane}")
+    return 0
+
+
+def _zablokuj(sciezka_stanu: Path):
+    plik = open(sciezka_stanu.with_name(sciezka_stanu.name + ".lock"), "w")
+    try:
+        fcntl.flock(plik, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        plik.close()
+        raise BladStanu("inna instancja odbiornika używa tego pliku stanu") from None
+    return plik
+
+
+def polecenie_uruchom(konf: Konfiguracja, raz: bool) -> int:
+    blokada = _zablokuj(konf.plik_stanu)
+    try:
+        odbiornik = Odbiornik(konf)
+        odbiornik.przygotuj()
+        stop = threading.Event()
+        for sygnal_systemowy in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sygnal_systemowy, lambda *_: stop.set())
+        log.info("zdarzenie=START_USLUGI wersja=%s tryb=%s terc=%s okres=%.0fs klucze=%s serwer=%s",
+                 WERSJA, konf.tryb, ",".join(konf.terc), konf.okres_s,
+                 ",".join(k.kid for k in konf.klucze), konf.serwer)
+        try:
+            if raz:
+                odbiornik.jeden_cykl()
+            else:
+                odbiornik.petla(stop)
+        finally:
+            odbiornik.zamknij()
+            log.info("zdarzenie=STOP_USLUGI")
+    finally:
+        blokada.close()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Odbiornik publicznego IoT Feed PL-CAP (wariant A).")
+    parser.add_argument("--debug", action="store_true", help="szczegółowy dziennik")
+    parser.add_argument("--wersja", action="version", version=WERSJA)
+    pod = parser.add_subparsers(dest="polecenie", required=True)
+    p_klucz = pod.add_parser("klucz", help="pobierz klucze publiczne do potwierdzenia poza pasmem")
+    p_klucz.add_argument("--serwer", default="https://alarm.soia.info")
+    p_klucz.add_argument("--zapisz-do", type=Path, help="katalog na pliki PEM (bez kluczy wycofanych)")
+    for nazwa, opis in (("sprawdz", "jednorazowa diagnostyka (niczego nie zmienia)"),
+                        ("inicjalizuj", "pierwsze utworzenie trwałego stanu"),
+                        ("uruchom", "praca ciągła")):
+        p = pod.add_parser(nazwa, help=opis)
+        p.add_argument("--konfiguracja", "-k", type=Path, required=True)
+        if nazwa == "inicjalizuj":
+            p.add_argument("--wymus", action="store_true", help="ponowna inicjalizacja (kopia starego stanu)")
+        if nazwa == "uruchom":
+            p.add_argument("--raz", action="store_true", help="jeden cykl i koniec")
+    argumenty = parser.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if argumenty.debug else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        if argumenty.polecenie == "klucz":
+            serwer = sprawdz_adres_serwera(argumenty.serwer, dopusc_http_lokalny=True)
+            return polecenie_klucz(serwer, argumenty.zapisz_do)
+        konf = wczytaj_konfiguracje(argumenty.konfiguracja)
+        if argumenty.polecenie == "sprawdz":
+            return polecenie_sprawdz(konf)
+        if argumenty.polecenie == "inicjalizuj":
+            return polecenie_inicjalizuj(konf, argumenty.wymus)
+        return polecenie_uruchom(konf, argumenty.raz)
+    except (BladKonfiguracji, BladStanu, BladSieci) as blad:
+        log.error("%s", blad)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

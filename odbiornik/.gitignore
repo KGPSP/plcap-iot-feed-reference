@@ -1,0 +1,6 @@
+# Stanowisko testowe i stan lokalny - nie commitować (klucz prywatny laboratorium)
+lab/
+stan*.json
+stan*.json.*
+__pycache__/
+.venv/

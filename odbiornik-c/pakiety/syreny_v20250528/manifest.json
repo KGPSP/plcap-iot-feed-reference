@@ -1,0 +1,25 @@
+{
+  "wersja": "syreny_v20250528",
+  "_zrodlo": "Sumy i parametry przykładowych plików potwierdzono na kopiach z publikacji KP PSP w Iławie. Linki i ścieżkę potwierdzenia pakietu wdrożeniowego podaje ZRODLA.md.",
+  "_uwaga": "ALARM: float32 stereo (kanały zgodne), choć karta referencyjna podaje PCM 16-bit mono. Odbiornik dekoduje oba formaty i podaje mono na wskazany kanał LINE OUT.",
+  "funkcje": {
+    "ALARM": {
+      "plik": "1_alarm_ludnosci.wav",
+      "sha256": "1b5f5ef4223c6bcffb9205f7bba82d1349ba928fbcaac50978e5d8a90763dcfa",
+      "rozmiar": 11533836,
+      "format": "float32",
+      "fs": 8000,
+      "kanaly": 2,
+      "czas_ms": 180000
+    },
+    "ODWOLANIE": {
+      "plik": "4_odwolanie_alarmu.wav",
+      "sha256": "4049bb3792210fcfd682bcbe2a7d512a310c4c0b7ca6a3e57851ec0203d7df63",
+      "rozmiar": 5772100,
+      "format": "float32",
+      "fs": 8000,
+      "kanaly": 1,
+      "czas_ms": 180000
+    }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "_opis": "Sterownik syreny elektronicznej (np. SS100 + PC-550A Z18), TERC 2061011. Kopiować do /etc/odbiornik-iot-feed/konfiguracja.json i uzupełnić według karty konfiguracji.",
+  "serwer": "https://alarm.soia.info",
+  "srodowisko": "production",
+  "wersje_profilu": ["0.1"],
+  "wersje_slownika": ["2026.1"],
+  "klasa_urzadzenia": "SIREN_CONTROLLER",
+  "terc": ["2061011"],
+  "klucze": [
+    {
+      "kid": "plcap-iot-soia-2026-02",
+      "plik_pem": "klucze/plcap-iot-soia-2026-02.pem",
+      "odcisk_sha256": "cbdba8255dcef3885912d6b711a56d57463ecbece9cc6af00e0381dd19a7e014",
+      "_zatwierdzil": "imię i nazwisko, data, źródło potwierdzenia odcisku poza pasmem"
+    }
+  ],
+  "plik_stanu": "/var/lib/odbiornik-iot-feed/stan.json",
+  "tryb": "obserwacja",
+  "okres_s": 30,
+  "timeout_s": 10,
+  "max_rozjazd_zegara_s": 30,
+  "wyjscie": {
+    "typ": "audio",
+    "pakiet": "/opt/soia/syreny_v20250528/manifest.json",
+    "audio": {
+      "backend": "alsa",
+      "urzadzenie": "default",
+      "kanaly": 2,
+      "kanal": "lewy",
+      "poziom_db": 0,
+      "bufor_ms": 200
+    },
+    "ptt": {
+      "typ": "polecenie",
+      "wlacz": ["/usr/local/bin/ptt-przekaznik", "on"],
+      "wylacz": ["/usr/local/bin/ptt-przekaznik", "off"],
+      "timeout_s": 5
+    },
+    "tpre_ms": 500,
+    "tpost_ms": 500,
+    "tolerancja_ms": 1000
+  }
+}

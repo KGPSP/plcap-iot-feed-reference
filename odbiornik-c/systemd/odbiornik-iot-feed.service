@@ -1,0 +1,27 @@
+[Unit]
+Description=Odbiornik publicznego IoT Feed PL-CAP dla sterownika syreny (wariant A, C)
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target sound.target
+
+[Service]
+Type=simple
+User=odbiornik
+Group=odbiornik
+# Dostęp do karty dźwiękowej (ALSA) i - jeśli program PTT steruje GPIO - do GPIO.
+SupplementaryGroups=audio
+#SupplementaryGroups=audio gpio
+ExecStart=/usr/local/bin/odbiornik-iot-feed uruchom --konfiguracja /etc/odbiornik-iot-feed/konfiguracja.json
+Restart=always
+RestartSec=10
+# KillMode=process: zatrzymanie albo awaria odbiornika NIE przerywa rozpoczętego sygnału.
+# Nadzorca cyklu (proces potomny) dokończy audio, Tpost i PTT OFF (FUN-06, AUDIO-08).
+KillMode=process
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/odbiornik-iot-feed
+
+[Install]
+WantedBy=multi-user.target

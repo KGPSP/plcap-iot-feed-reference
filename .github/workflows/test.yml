@@ -1,0 +1,28 @@
+name: Testy odbiorników
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  integracja:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Pobierz kod
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Zainstaluj zależności testowe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libcurl4-openssl-dev libssl-dev libasound2-dev python3-cryptography
+      - name: Testy Python
+        working-directory: odbiornik
+        run: /usr/bin/python3 -m unittest -v test_odbiornik_iot_feed.py
+      - name: Kompilacja C z ALSA i testy
+        working-directory: odbiornik-c
+        run: make ALSA=1 test

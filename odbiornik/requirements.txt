@@ -1,0 +1,3 @@
+# Jedyna zależność spoza biblioteki standardowej: Ed25519.
+# Na Raspberry Pi OS / Debianie można zamiast pip użyć pakietu systemowego: apt install python3-cryptography
+cryptography>=3.4

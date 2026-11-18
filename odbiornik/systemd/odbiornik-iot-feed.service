@@ -1,0 +1,29 @@
+[Unit]
+Description=Odbiornik publicznego IoT Feed PL-CAP (wariant A)
+Documentation=file:///opt/odbiornik-iot-feed/README.md
+# Start dopiero po synchronizacji czasu i uzyskaniu sieci: bez wiarygodnego czasu nie ma wykonań.
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=odbiornik
+Group=odbiornik
+# Odkomentuj, gdy program wyjścia steruje GPIO bezpośrednio (grupa istnieje na Raspberry Pi OS).
+#SupplementaryGroups=gpio
+WorkingDirectory=/opt/odbiornik-iot-feed
+ExecStart=/usr/bin/python3 /opt/odbiornik-iot-feed/odbiornik_iot_feed.py uruchom --konfiguracja /etc/odbiornik-iot-feed/konfiguracja.json
+Restart=always
+RestartSec=10
+# Zatrzymanie usługi wyłącza wyjście syreny (stan bezpieczny) i zapisuje przerwanie w historii.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Utwardzenie: stan tylko w /var/lib/odbiornik-iot-feed, reszta systemu tylko do odczytu.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/odbiornik-iot-feed
+
+[Install]
+WantedBy=multi-user.target

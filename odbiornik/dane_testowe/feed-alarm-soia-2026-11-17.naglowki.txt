@@ -1,0 +1,17 @@
+HTTP/2 200 
+date: Tue, 17 Nov 2026 15:44:20 GMT
+content-type: application/json; charset=utf-8
+cf-cache-status: EXPIRED
+cache-control: public, max-age=5, must-revalidate, no-transform
+etag: "4867252e3e7e07b936da9221f4d4ccd1a7040e5c9ccf82652886d7baa15ae9a4"
+last-modified: Tue, 17 Nov 2026 15:44:20 GMT
+server: cloudflare
+strict-transport-security: max-age=63072000; includeSubDomains; preload
+vary: rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch
+via: 1.1 google
+content-security-policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://unpkg.com; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; worker-src 'self' blob:; font-src 'self' data:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'
+permissions-policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+referrer-policy: strict-origin-when-cross-origin
+x-content-type-options: nosniff
+x-frame-options: DENY
+
