@@ -234,7 +234,8 @@ int konf_wczytaj(const char *sciezka, konf_t *k, char *blad, size_t dlb) {
     static const char *const znane[] = {"serwer", "srodowisko", "wersje_profilu", "wersje_slownika",
                                         "klasa_urzadzenia", "terc", "klucze", "plik_stanu", "tryb", "okres_s",
                                         "timeout_s", "max_rozjazd_zegara_s", "wyjscie", "dopusc_http_lokalny", NULL};
-    char *dane = NULL, katalog[K_SCIEZKA], tmp[K_SCIEZKA], tryb[32], bl[256];
+    /* realpath wymaga bufora PATH_MAX. Pola konfiguracji mają własne limity. */
+    char *dane = NULL, katalog[PATH_MAX], tmp[K_SCIEZKA], tryb[32], bl[256];
     size_t dl = 0;
     j_wartosc *d = NULL;
     int wynik = -1;
