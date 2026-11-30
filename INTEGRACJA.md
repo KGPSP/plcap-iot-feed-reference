@@ -1,12 +1,12 @@
 # Integracja z publicznym IoT Feed
 
-Odbiornik działa lokalnie przy syrenie. Pobiera podpisany wykaz poleceń z `alarm.soia.info`, kwalifikuje komendy i przekazuje decyzję do wyjścia dobranego do urządzenia. Ten przewodnik prowadzi od sprawdzenia kontraktu do pierwszej próby na stanowisku bez toru alarmowego.
+Odbiornik działa lokalnie przy syrenie. Pobiera podpisany wykaz poleceń z serwera wskazanego w konfiguracji, kwalifikuje komendy i przekazuje decyzję do wyjścia dobranego do urządzenia. Do prób służy instalacja testowa `https://alarm.soia.info`. Docelowym adresem produkcyjnym jest `https://alarm.gov.pl`.
 
 | Warstwa | Co opisuje |
 |---|---|
 | CAP 1.2 | Format komunikatu ostrzegawczego, w tym status, typ wiadomości i obszar. [Standard OASIS](https://docs.oasis-open.org/emergency/cap/v1.2/CAP-v1.2-os.html) |
 | PL-CAP | Polski profil komunikatu CAP. |
-| `PL-CAP-DIST-IOT` | Profil dystrybucji poleceń do urządzeń. W tym przykładzie sterownik czyta JSON przez HTTPS i weryfikuje podpis Ed25519. [Metadane profilu Operatora](https://alarm.soia.info/api/v1/iot/profile) |
+| `PL-CAP-DIST-IOT` | Profil dystrybucji poleceń do urządzeń. W tym przykładzie sterownik czyta JSON przez HTTPS i weryfikuje podpis Ed25519. [Metadane profilu instalacji testowej](https://alarm.soia.info/api/v1/iot/profile) |
 
 Publiczny odczyt wykorzystuje `GET`. `eventWindow` daje kontekst, a wejściem do kwalifikacji wyjścia jest `activeCommands`. Potwierdzenie lokalnego wykonania zostaje w dzienniku urządzenia.
 
@@ -47,6 +47,12 @@ sequenceDiagram
 
 Katalog adresów, odsyłacze do GUS, próbki i pochodzenie WAV są w [Źródłach](ZRODLA.md). Użyj plików [przykładowej konfiguracji Python](odbiornik/konfiguracja.przyklad.json) i [przykładowej konfiguracji C](odbiornik-c/konfiguracja.przyklad.json) jako szablonów. Ścieżka względna do PEM jest liczona od katalogu konfiguracji.
 
+### Konfiguracja dla produkcji
+
+1. Przygotuj oddzielny plik konfiguracji. Wpisz `"serwer": "https://alarm.gov.pl"` i uzgodniony z Operatorem `profil_iot`. W `srodowisko` wpisz oczekiwaną wartość podpisanego pola `environment` potwierdzoną dla tego strumienia. Przykłady testowe mają `srodowisko` ustawione na `production`, ponieważ taką wartość zawierała koperta z `alarm.soia.info`.
+2. Zastąp całą testową listę `klucze`. Od Operatora uzyskaj dla `alarm.gov.pl` produkcyjny klucz publiczny Ed25519 i potwierdź niezależnym kanałem jego `kid` i pełny odcisk SHA-256 SPKI DER. Oblicz odcisk z PEM i porównaj go z potwierdzoną wartością. Wpisz `kid`, ścieżkę do tego PEM i odcisk w `klucze[]`. Dołączony do repozytorium PEM dla `alarm.soia.info` służy wyłącznie konfiguracji testowej.
+3. Wskaż osobny `plik_stanu` dla produkcji, np. `/var/lib/odbiornik-iot-feed/stan-produkcja-02.json` dla profilu 0.2. Rozpocznij w trybie `obserwacja`. Po udostępnieniu strumienia przez Operatora wykonaj `sprawdz`, a następnie `inicjalizuj`, aby zapisać początkową sekwencję i historię z docelowej instalacji. Uzgodnij odbiór toru przed przełączeniem na `wykonanie`.
+
 ### Wybór profilu i próba odwołania
 
 | `profil_iot` | Słownik i ścieżka | Znaczenie komend |
@@ -60,7 +66,7 @@ Stanowisko `python3 odbiornik/stanowisko_testowe.py --katalog lab --scenariusz o
 
 ## 2. Sprawdź publiczny odczyt
 
-Poniższe polecenia zapisują metadane i kopię odpowiedzi we wskazanym katalogu. Nagłówki `Date`, `ETag` i `Cache-Control` pomagają odróżnić odpowiedź aktualną od kopii. Kopia ma wartość do badania podpisu po wygaśnięciu, a wykonanie wymaga świeżej odpowiedzi.
+Poniższe polecenia pobierają dane z instalacji testowej `alarm.soia.info` i zapisują je we wskazanym katalogu. Nagłówki `Date`, `ETag` i `Cache-Control` pomagają odróżnić odpowiedź aktualną od kopii. Kopia ma wartość do badania podpisu po wygaśnięciu, a wykonanie wymaga świeżej odpowiedzi.
 
 ```sh
 odczyt=$(mktemp -d)

@@ -1,5 +1,5 @@
 {
-  "_opis": "Sterownik syreny elektronicznej (np. SS100 + PC-550A Z18), TERC 2061011. Kopiować do /etc/odbiornik-iot-feed/konfiguracja.json i uzupełnić według karty konfiguracji.",
+  "_opis": "Sterownik syreny elektronicznej (np. SS100 + PC-550A Z18), TERC 2061011. Konfiguracja instalacji testowej https://alarm.soia.info. Wartość srodowisko=production odpowiada kopercie z testów. Dla docelowej produkcji pod https://alarm.gov.pl przygotuj osobną konfigurację i plik stanu oraz potwierdź u Operatora produkcyjny PEM, kid i odcisk.",
   "serwer": "https://alarm.soia.info",
   "srodowisko": "production",
   "profil_iot": "0.1",

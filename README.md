@@ -2,6 +2,8 @@
 
 Przykładowe odbiorniki w Pythonie i C dla wykonawców integrujących syrenę z publicznym profilem `PL-CAP-DIST-IOT` w wariancie A. Odbiornik przy syrenie pobiera podpisany feed, sprawdza klucz i TERC, zapisuje decyzję i przekazuje zlecenie do lokalnego adaptera.
 
+**Adres testowy to `https://alarm.soia.info`. Docelowy adres produkcyjny to `https://alarm.gov.pl`.** Przykłady konfiguracji obu odbiorników służą do obserwacji instalacji testowej. Dla produkcji przygotuj osobną konfigurację z kluczem i odciskiem potwierdzonymi dla domeny `alarm.gov.pl` oraz osobnym plikiem stanu. [Konfiguracja dla produkcji](INTEGRACJA.md#konfiguracja-dla-produkcji)
+
 ```mermaid
 flowchart LR
     F["Publiczny IoT Feed"]

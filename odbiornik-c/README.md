@@ -87,7 +87,7 @@ W plikach widać rozbieg ok. 2 s do ok. 840 Hz. Przed odbiorem potwierdź z Oper
 
 Do lokalnej próby wykonaj `make test`. Na macOS potrzebujesz narzędzi wiersza poleceń Xcode i OpenSSL 3 z Homebrew. Na Linuksie do próby ALSA dodaj `libasound2-dev` i zbuduj przez `make ALSA=1 test`. [Scenariusz integracyjny](../INTEGRACJA.md#4-uruchom-obie-implementacje-na-tym-samym-stanowisku) korzysta z symulacji i działa w obu systemach.
 
-Poniższy układ ścieżek dotyczy przygotowania plików na Linuksie. Termin uruchomienia toru ustala właściciel po próbach.
+Poniższy układ ścieżek dotyczy przygotowania plików na Linuksie. Instalowany przykład wskazuje serwer testowy `alarm.soia.info`. Dla docelowego `alarm.gov.pl` przygotuj osobny plik konfiguracyjny zgodnie z [instrukcją konfiguracji dla produkcji](../INTEGRACJA.md#konfiguracja-dla-produkcji). Termin uruchomienia toru ustala właściciel po próbach.
 
 ```sh
 sudo apt install build-essential libcurl4-openssl-dev libssl-dev libasound2-dev
@@ -164,7 +164,7 @@ Wyniki po dodaniu profilu 0.2 i próby 180 s znajdują się w [raporcie integrac
 | `make test` (clang 21, macOS) | 226 asercji, 0 błędów |
 | `make CC=gcc-16 test` (`-Wall -Wextra -Wpedantic -Werror`) | 0 ostrzeżeń, 226 asercji, 0 błędów |
 | `make asan` (AddressSanitizer + UBSan, w tym 20 000 zniekształconych wejść JSON) | 0 błędów |
-| Zapis kanoniczny złotego wektora i próbki produkcyjnej | bajtowo zgodny z wersją Python (SHA-256 identyczne) |
+| Zapis kanoniczny złotego wektora i próbki z instalacji testowej `alarm.soia.info` | bajtowo zgodny z wersją Python (SHA-256 identyczne) |
 | Podpis złotego wektora CAP_ALERT i próbki z alarm.soia.info | poprawny; modyfikacje odrzucone |
 | `klucz` i `sprawdz` na żywym alarm.soia.info | wszystkie pozycje `[ OK ]` |
 | Pełny cykl na oficjalnym `1_alarm_ludnosci.wav` | 1 440 000 ramek LINE OUT identycznych z dekodowaniem numpy |
