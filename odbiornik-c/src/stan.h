@@ -10,6 +10,10 @@
 #include <stdint.h>
 
 #include "json.h"
+#include "konfiguracja.h"
+
+#define STAN_MAKS_ID 50000u
+#define STAN_MAKS_BAJTOW_ID (4u * 1024u * 1024u)
 
 j_wartosc *stan_nowy(int64_t teraz_us);
 /* NULL przy błędzie; *brak_pliku = 1, gdy plik nie istnieje. */
@@ -17,6 +21,11 @@ j_wartosc *stan_wczytaj(const char *sciezka, int *brak_pliku, char *blad, size_t
 /* Zapis atomowy: plik tymczasowy, fsync, rename, fsync katalogu. 0 = ok. */
 int stan_zapisz(const j_wartosc *stan, const char *sciezka, char *blad, size_t dl_bledu);
 
+/* Jeden plik należy do jednej krotki (środowisko, profil, słownik). */
+int stan_przypnij(j_wartosc *s, const konf_t *k, int nowy, char *blad, size_t dl);
+int stan_obsluzone(const j_wartosc *s, const char *id);
+/* Wspólny budżet wszystkich zakończonych prób, również po redukcji do samego ID. */
+int stan_pojemnosc(const j_wartosc *s, const char *const *nowe_id, size_t n, int *ostrzezenie);
 long long stan_sekwencja(const j_wartosc *s);
 const char *stan_tekst(const j_wartosc *s, const char *pole);
 j_wartosc *stan_sekcja(j_wartosc *s, const char *nazwa); /* komendy | oczekujace | obserwacje */

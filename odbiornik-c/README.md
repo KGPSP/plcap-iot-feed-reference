@@ -1,6 +1,6 @@
 # Odbiornik IoT Feed w C dla sterownika syreny elektronicznej (wariant A)
 
-Odbiornik w C pokazuje, jak połączyć klienta publicznego IoT Feed z lokalnym odtwarzaniem WAV przez LINE OUT i nadzorem PTT. Reguły odbioru i format stanu odpowiadają [wersji Python](../odbiornik/README.md). [Przewodnik integracji](../INTEGRACJA.md) opisuje kontrakt, [Źródła](../ZRODLA.md) podają pochodzenie danych, a [Weryfikacja](../WERYFIKACJA.md) opisuje usterki do usunięcia przed odbiorem sprzętowym.
+Odbiornik w C pokazuje, jak połączyć klienta publicznego IoT Feed z lokalnym odtwarzaniem WAV przez LINE OUT i nadzorem PTT. Reguły odbioru odpowiadają [wersji Python](../odbiornik/README.md). [Przewodnik integracji](../INTEGRACJA.md) opisuje kontrakt, [Źródła](../ZRODLA.md) podają pochodzenie danych, a [Weryfikacja](../WERYFIKACJA.md) zawiera wyniki prób oprogramowania oraz zakres pomiarów sprzętowych.
 
 | | |
 |---|---|
@@ -15,7 +15,7 @@ Odbiornik w C pokazuje, jak połączyć klienta publicznego IoT Feed z lokalnym 
 flowchart LR
     O["Odbiornik"] -- "Cykliczny GET przez HTTPS" --> F["Publiczny IoT Feed"]
     F -- "Podpisany JSON" --> O
-    O -- "fork: zlecenie ALARM" --> N["nadzorca cyklu<br/>(proces)"]
+    O -- "fork: zlecenie ALARM lub ODWOLANIE" --> N["nadzorca cyklu<br/>(proces)"]
     N -- "fork" --> P["odtwarzacz<br/>(proces)"]
     N -- "program PTT" --> R["przekaźnik PTT"]
     P -- "ALSA S16" --> L["LINE OUT CH1"]
@@ -24,7 +24,7 @@ flowchart LR
     N -. "wynik: cykle/&lt;id&gt;.json" .-> O
 ```
 
-1. **Odbiornik** pobiera feed, sprawdza podpis, czas, sekwencję i TERC. Decyzję zapisuje trwale, a potem zleca funkcję `ALARM`. Ścieżka WAV pochodzi z lokalnego manifestu. [Reguły klienta](../INTEGRACJA.md#3-przenieś-reguły-do-własnego-klienta)
+1. **Odbiornik** pobiera feed, sprawdza podpis, czas, sekwencję i TERC. Decyzję zapisuje trwale, a potem zleca funkcję `ALARM` lub `ODWOLANIE`. Ścieżka WAV pochodzi z lokalnego manifestu. [Reguły klienta](../INTEGRACJA.md#3-przenieś-reguły-do-własnego-klienta)
 2. **Nadzorca cyklu** to osobny proces, niezależny od odbiornika. Awaria, restart albo zatrzymanie usługi nie przerywają rozpoczętego sygnału (`KillMode=process`).
 3. **Odtwarzacz** to kolejny proces. Otwiera wyjście audio i podaje ciszę, a po poleceniu startu odtwarza cały plik.
 
@@ -43,16 +43,16 @@ blokada toru -> sprawdzenie pliku (obecność, rozmiar, SHA-256, dekodowanie, ma
 | Sytuacja | Zachowanie |
 |---|---|
 | Błąd pliku albo otwarcia odtwarzacza | Odbiornik kończy próbę przed PTT i audio. Wynik `blad_przed_startem` zawiera przyczynę, np. `brak_pliku`, `suma_niezgodna`, `parametry_niezgodne` albo `blad_odtwarzacza`. |
-| Błąd adaptera PTT | Próba kończy się przed audio z przyczyną `blad_ptt`. Zwalnianie PTT po częściowym załączeniu opisuje [otwarta usterka](../WERYFIKACJA.md#co-wymaga-poprawy-przed-wdrożeniem). |
+| Błąd adaptera PTT | Próba załączenia jest zapisywana na dysku przed ON. Po błędzie adaptera nadzorca wywołuje OFF. Brak potwierdzenia OFF blokuje następny cykl do przywrócenia bezpiecznego stanu. |
 | Komenda wygasła w czasie Tpre | brak audio, PTT OFF, wynik `wygasla_w_przygotowaniu` |
 | Odtwarzacz zawieszony | po czasie pliku + tolerancji od AUDIO START nadzorca kończy go `SIGKILL`; potem Tpost i PTT OFF, wynik `przerwany` (`limit_audio`) |
-| Limit PTT | Nadzorca wyznacza termin audio z budżetu `Tpre + czas pliku + Tpost + tolerancja`. Program PTT ma własny timeout, więc fizyczny czas załączenia wymaga osobnego limitu. [Wynik próby](../WERYFIKACJA.md#co-wymaga-poprawy-przed-wdrożeniem) |
+| Limit PTT | Nadzorca wyznacza termin audio z budżetu `Tpre + czas pliku + Tpost + tolerancja`. Program PTT ma własny timeout, więc fizyczny czas załączenia wymaga osobnego limitu. Po spóźnionym potwierdzeniu OFF wynik cyklu wskazuje przekroczenie limitu. |
 | `SIGTERM` do nadzorcy | kontrolowane przerwanie: stop odtwarzacza, PTT OFF, wynik `przerwany` (`przerwano_na_polecenie`) |
 | Awaria odbiornika w trakcie cyklu | cykl trwa dalej; po restarcie odbiornik odbiera wynik z `cykle/`, a do końca cyklu tor jest zajęty i nowe starty są blokowane |
 | Restart odbiornika bez wyniku i przy wolnym torze | `wynik_nieznany` i brak ponownej emisji; PTT OFF jako stan bezpieczny |
 | Awaria nadzorcy po PTT ON | **wymagany sprzętowy ogranicznik czasu PTT albo wzmacniacza.** Odtwarzacz sam kończy się po końcu pliku, ale stanu przekaźnika nikt już nie zwolni |
 
-Plik nigdy nie jest zastępowany innym sygnałem, generatorem ani zapętlonym krótszym plikiem (AUDIO-05). Brak poprawnego pliku `ALARM` wyłącza gotowość. Odbiornik zapisuje wtedy decyzję `funkcja_niegotowa` i wpis `zdarzenie=GOTOWOSC ... stan=NIE` (AUDIO-04).
+Plik nigdy nie jest zastępowany innym sygnałem, generatorem ani zapętlonym krótszym plikiem (AUDIO-05). Brak poprawnego pliku dla którejkolwiek z dwóch funkcji wyłącza gotowość pakietu. Odbiornik zapisuje wtedy decyzję `funkcja_niegotowa` i wpis `zdarzenie=GOTOWOSC ... stan=NIE` (AUDIO-04).
 
 ## 2. Pakiet plików WAV
 
@@ -63,7 +63,7 @@ Pakiet to katalog z plikami i `manifest.json`. [Przykładowy manifest `syreny_v2
 | `ALARM` | `1_alarm_ludnosci.wav` | `1b5f5ef4…63dcfa` | float32, 8 kHz, 2 kanały (zgodne) | 180,00 s |
 | `ODWOLANIE` | `4_odwolanie_alarmu.wav` | `4049bb37…7df63` | float32, 8 kHz, mono | 180,00 s |
 
-`ALARM` jest jedyną funkcją zlecaną przez IoT Feed (profil 0.1). `ODWOLANIE` musi być w pakiecie urządzenia (AUDIO-01), a uruchamia się je lokalnie poleceniem `odtworz`, bo profil 0.1 nie ma takiej komendy.
+`START` zleca plik `ALARM`. W profilu `0.2` podpisana decyzja `ALL_CLEAR` zleca plik `ODWOLANIE`. W obu profilach `CANCEL_PENDING` działa bez dźwięku. Polecenie `pakiet` sprawdza obecność i integralność obu pozycji.
 
 Dekoder przyjmuje PCM 8/16/24/32 bit, float 32/64 bit i `WAVE_FORMAT_EXTENSIBLE`, 1–2 kanały. Sygnał miesza do mono i zapisuje jako S16 na wybrany kanał LINE OUT (`kanal`: `lewy` = CH1, `prawy`, `oba`). Poziom (`poziom_db`) może tylko tłumić (AUDIO-07).
 
@@ -156,6 +156,8 @@ audio_stop=… ptt_off=… czas_audio_ms=… ramek=1440000/1440000
 ```
 
 ## 6. Weryfikacja
+
+Wyniki po dodaniu profilu 0.2 i próby 180 s znajdują się w [raporcie integracyjnym](../WERYFIKACJA.md). Poniższa tabela opisuje wcześniejsze próby z 18 listopada 2026 r.
 
 | Sprawdzenie | Wynik |
 |---|---|

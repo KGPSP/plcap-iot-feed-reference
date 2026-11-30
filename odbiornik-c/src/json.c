@@ -14,6 +14,7 @@ typedef struct {
     char *blad;
     size_t dl_bledu;
     int glebokosc;
+    size_t maks_kluczy;
 } parser_t;
 
 static void ustaw_blad(parser_t *ps, const char *opis) {
@@ -329,6 +330,13 @@ zle:
     return NULL;
 }
 
+static int porownaj_klucze(const void *a, const void *b) {
+    const j_para *x = a, *y = b;
+    size_t n = x->dl < y->dl ? x->dl : y->dl;
+    int wynik = memcmp(x->klucz, y->klucz, n);
+    return wynik ? wynik : (x->dl > y->dl) - (x->dl < y->dl);
+}
+
 static j_wartosc *parsuj_obiekt(parser_t *ps) {
     j_wartosc *w = j_nowy(J_OBIEKT);
     if (!w) return NULL;
@@ -346,9 +354,9 @@ static j_wartosc *parsuj_obiekt(parser_t *ps) {
             goto zle;
         }
         if (parsuj_tekst(ps, &klucz, &dl)) goto zle;
-        if (w->n_par >= J_MAKS_KLUCZY || znajdz(w, klucz, dl) >= 0) {
+        if (w->n_par >= ps->maks_kluczy || (ps->maks_kluczy == J_MAKS_KLUCZY && znajdz(w, klucz, dl) >= 0)) {
             free(klucz);
-            ustaw_blad(ps, w->n_par >= J_MAKS_KLUCZY ? "za dużo kluczy" : "powtórzony klucz");
+            ustaw_blad(ps, w->n_par >= ps->maks_kluczy ? "za dużo kluczy" : "powtórzony klucz");
             goto zle;
         }
         pomin_biale(ps);
@@ -377,6 +385,15 @@ static j_wartosc *parsuj_obiekt(parser_t *ps) {
             continue;
         }
         if (ps->p < ps->k && *ps->p == '}') {
+            if (ps->maks_kluczy != J_MAKS_KLUCZY && w->n_par > 1) {
+                qsort(w->pary, w->n_par, sizeof *w->pary, porownaj_klucze);
+                for (size_t i = 1; i < w->n_par; i++) {
+                    if (porownaj_klucze(&w->pary[i - 1], &w->pary[i]) == 0) {
+                        ustaw_blad(ps, "powtórzony klucz");
+                        goto zle;
+                    }
+                }
+            }
             ps->p++;
             return w;
         }
@@ -426,13 +443,14 @@ static j_wartosc *parsuj_wartosc(parser_t *ps) {
     return w;
 }
 
-j_wartosc *j_parsuj(const char *dane, size_t dl, char *blad, size_t dl_bledu) {
+j_wartosc *j_parsuj_z_limitem(const char *dane, size_t dl, char *blad, size_t dl_bledu, size_t maks_kluczy) {
     parser_t ps;
     ps.p = ps.poczatek = (const unsigned char *)dane;
     ps.k = ps.p + dl;
     ps.blad = blad;
     ps.dl_bledu = dl_bledu;
     ps.glebokosc = 0;
+    ps.maks_kluczy = maks_kluczy;
     if (blad && dl_bledu) blad[0] = '\0';
     pomin_biale(&ps);
     j_wartosc *w = parsuj_wartosc(&ps);
@@ -444,6 +462,10 @@ j_wartosc *j_parsuj(const char *dane, size_t dl, char *blad, size_t dl_bledu) {
         return NULL;
     }
     return w;
+}
+
+j_wartosc *j_parsuj(const char *dane, size_t dl, char *blad, size_t dl_bledu) {
+    return j_parsuj_z_limitem(dane, dl, blad, dl_bledu, J_MAKS_KLUCZY);
 }
 
 /* ---- odczyt i budowa ------------------------------------------------------ */
@@ -535,7 +557,7 @@ j_wartosc *j_kopia(const j_wartosc *w) {
         j_bufor_zwolnij(&b);
         return NULL;
     }
-    j_wartosc *k = j_parsuj(b.dane, b.dl, NULL, 0);
+    j_wartosc *k = j_parsuj_z_limitem(b.dane, b.dl, NULL, 0, (size_t)-1);
     j_bufor_zwolnij(&b);
     return k;
 }
@@ -578,10 +600,7 @@ static int zapisz_tekst(j_bufor *b, const char *s, size_t n) {
  * Array.prototype.sort() w JavaScripcie. */
 static int porownaj_pary(const void *a, const void *b) {
     const j_para *x = *(const j_para *const *)a, *y = *(const j_para *const *)b;
-    size_t n = x->dl < y->dl ? x->dl : y->dl;
-    int r = memcmp(x->klucz, y->klucz, n);
-    if (r) return r;
-    return (x->dl > y->dl) - (x->dl < y->dl);
+    return porownaj_klucze(x, y);
 }
 
 static int zapisz(const j_wartosc *w, j_bufor *b, const char *pomin) {

@@ -302,7 +302,8 @@ typedef struct {
 } wykonawca_t;
 static wykonawca_t wyk;
 
-static int zlec_test(odbiornik_t *o, const char *id, const char *funkcja, int64_t np, char *blad, size_t dlb) {
+static int zlec_test(odbiornik_t *o, const char *id, const char *funkcja, int64_t najwczesniej, int64_t np, char *blad, size_t dlb) {
+    (void)najwczesniej;
     (void)funkcja;
     (void)np;
     j_wartosc *s;
@@ -650,11 +651,11 @@ static void test_odbiornik_wyniki_i_restart(void) {
     snprintf(w.wynik, sizeof w.wynik, "wykonany_w_calosci");
     snprintf(w.przyczyna, sizeof w.przyczyna, "-");
     w.audio_start_us = T0;
-    cykl_zlecenie z = {&konf, "iot-start-A", "ALARM", 0, 0, 0};
+    cykl_zlecenie z = {&konf, "iot-start-A", "ALARM", 0, 0, 0, 0};
     SPRAWDZ(cykl_zapisz_wynik(konf.katalog_roboczy, &z, &w) == 0);
     odb_odbierz_wyniki(&odb);
     SPRAWDZ_TEKST(decyzja("iot-start-A"), "wykonany_w_calosci");
-    cykl_nazwa_wyniku(konf.katalog_roboczy, "iot-start-A", p, sizeof p);
+    cykl_nazwa_wyniku(&konf, "iot-start-A", p, sizeof p);
     SPRAWDZ(access(p, F_OK) != 0);
     odb_zwolnij(&odb);
     /* restart przy zleconym cyklu bez wyniku i wolnym torze: wynik nieznany, bez ponownej emisji */
@@ -1042,7 +1043,7 @@ static void test_cykl_pelny_audio_08(void) {
     sciezka(wy, sizeof wy, "lineout.raw");
     snprintf(wyj_audio, sizeof wyj_audio, "{\"backend\":\"plik\",\"urzadzenie\":\"%s\",\"kanaly\":2,\"kanal\":\"lewy\",\"tempo_rzeczywiste\":1}", wy);
     konfiguracja_audio(wyj_audio, 300, 300);
-    cykl_zlecenie z = {&konf, "iot-start-A", "ALARM", 0, 0, 0};
+    cykl_zlecenie z = {&konf, "iot-start-A", "ALARM", 0, 0, 0, 0};
     int64_t t0 = czas_monotoniczny_us();
     SPRAWDZ(cykl_wykonaj(&z, &w) == 0);
     double trwal = (double)(czas_monotoniczny_us() - t0) / US_NA_S;
@@ -1085,10 +1086,10 @@ static void test_cykl_bledy_audio_09(void) {
     snprintf(wyj_audio, sizeof wyj_audio, "{\"backend\":\"plik\",\"urzadzenie\":\"%s\",\"kanaly\":1,\"tempo_rzeczywiste\":1}", wy);
     konfiguracja_audio(wyj_audio, 200, 100);
     /* wygaśnięcie w fazie przygotowania: PTT zwolniony, brak audio */
-    cykl_zlecenie z = {&konf, "iot-start-W", "ALARM", czas_systemowy_us() - S(1), 0, 0};
+    cykl_zlecenie z = {&konf, "iot-start-W", "ALARM", czas_systemowy_us() - S(1), 0, 0, 0};
     SPRAWDZ(cykl_wykonaj(&z, &w) != 0);
     SPRAWDZ_TEKST(w.wynik, "wygasla_w_przygotowaniu");
-    SPRAWDZ(w.audio_start_us == 0 && w.ptt_off_us != 0);
+    SPRAWDZ(w.audio_start_us == 0 && w.ptt_on_us == 0 && w.ptt_off_us == 0);
     /* plik uszkodzony: bez PTT */
     sciezka(p, sizeof p, "ptt.log");
     unlink(p);
@@ -1119,6 +1120,43 @@ static void test_cykl_bledy_audio_09(void) {
     SPRAWDZ(cykl_tor_zajety(konf.katalog_roboczy) == 0);
 }
 
+static void test_blad_i_limit_ptt(void) {
+    char p[600], wy[600], wyj_audio[800], log[600], polecenie[750], blad[256];
+    cykl_wynik w;
+    nowy_katalog();
+    sciezka(p, sizeof p, "alarm.wav");
+    zrob_wav(p, 1, 0, 1);
+    manifest_testowy("alarm.wav", "ALARM", 1000);
+    sciezka(wy, sizeof wy, "lineout.raw");
+    snprintf(wyj_audio, sizeof wyj_audio, "{\"backend\":\"plik\",\"urzadzenie\":\"%s\",\"kanaly\":1,\"tempo_rzeczywiste\":0}", wy);
+    konfiguracja_audio(wyj_audio, 0, 0);
+    cykl_zlecenie z = {&konf, "test-ptt", "ALARM", 0, 0, 0, 0};
+    sciezka(log, sizeof log, "ptt.log");
+    char **on = konf.audio.ptt_wlacz.argv, **off = konf.audio.ptt_wylacz.argv;
+    char *oryg_on = on[2], *oryg_off = off[2];
+    snprintf(polecenie, sizeof polecenie, "echo ON >> %s; exit 1", log);
+    on[2] = polecenie;
+    SPRAWDZ(cykl_wykonaj(&z, &w) != 0 && !w.audio_start_us && w.ptt_off_us);
+    char *wpisy = czytaj(log, NULL);
+    SPRAWDZ_TEKST(wpisy, "ON\nOFF test-ptt\n");
+    free(wpisy);
+    off[2] = "exit 1";
+    SPRAWDZ(cykl_wykonaj(&z, &w) != 0);
+    SPRAWDZ_TEKST(w.wynik, "blad_zwolnienia_ptt");
+    SPRAWDZ(cykl_ptt_niepotwierdzone(konf.katalog_roboczy));
+    on[2] = oryg_on;
+    SPRAWDZ(cykl_wykonaj(&z, &w) != 0 && !w.ptt_on_us);
+    off[2] = oryg_off;
+    SPRAWDZ(cykl_potwierdz_off(&konf, blad, sizeof blad) == 0);
+    SPRAWDZ(!cykl_ptt_niepotwierdzone(konf.katalog_roboczy));
+    konf.audio.tolerancja_ms = 100;
+    off[2] = "sleep 1.25";
+    SPRAWDZ(cykl_wykonaj(&z, &w) != 0);
+    SPRAWDZ_TEKST(w.wynik, "przekroczono_czas_ptt");
+    SPRAWDZ(w.ptt_off_us > w.ptt_on_us && !cykl_ptt_niepotwierdzone(konf.katalog_roboczy));
+    off[2] = oryg_off;
+}
+
 static void test_cykl_zawieszony_odtwarzacz_fun_06(void) {
     char p[600], wyj_audio[800], fifo[700];
     cykl_wynik w;
@@ -1131,7 +1169,7 @@ static void test_cykl_zawieszony_odtwarzacz_fun_06(void) {
     int czytelnik = open(fifo, O_RDONLY | O_NONBLOCK); /* nikt nie czyta: zapis odtwarzacza utknie */
     snprintf(wyj_audio, sizeof wyj_audio, "{\"backend\":\"plik\",\"urzadzenie\":\"%s\",\"kanaly\":2,\"tempo_rzeczywiste\":0}", fifo);
     konfiguracja_audio(wyj_audio, 100, 100);
-    cykl_zlecenie z = {&konf, "iot-start-H", "ALARM", 0, 0, 0};
+    cykl_zlecenie z = {&konf, "iot-start-H", "ALARM", 0, 0, 0, 0};
     int64_t t0 = czas_monotoniczny_us();
     SPRAWDZ(cykl_wykonaj(&z, &w) != 0);
     double trwal = (double)(czas_monotoniczny_us() - t0) / US_NA_S;
@@ -1151,7 +1189,7 @@ static void test_cykl_w_tle_i_sigterm(void) {
     sciezka(wy, sizeof wy, "lineout.raw");
     snprintf(wyj_audio, sizeof wyj_audio, "{\"backend\":\"plik\",\"urzadzenie\":\"%s\",\"kanaly\":1,\"tempo_rzeczywiste\":1}", wy);
     konfiguracja_audio(wyj_audio, 100, 100);
-    cykl_zlecenie z = {&konf, "iot-start-T", "ALARM", 0, 0, 0};
+    cykl_zlecenie z = {&konf, "iot-start-T", "ALARM", 0, 0, 0, 0};
     char b[256];
     pid_t pid = cykl_uruchom_w_tle(&z, b, sizeof b);
     SPRAWDZ(pid > 0);
@@ -1161,7 +1199,7 @@ static void test_cykl_w_tle_i_sigterm(void) {
     kill(pid, SIGTERM);
     waitpid(pid, NULL, 0);
     SPRAWDZ(cykl_tor_zajety(konf.katalog_roboczy) == 0);
-    cykl_nazwa_wyniku(konf.katalog_roboczy, "iot-start-T", p, sizeof p);
+    cykl_nazwa_wyniku(&konf, "iot-start-T", p, sizeof p);
     j_wartosc *wyn = wczytaj_json(p);
     SPRAWDZ_TEKST(j_tekst(j_pole(wyn, "wynik")), "przerwany");
     SPRAWDZ(strstr(j_tekst(j_pole(wyn, "przyczyna")) ? j_tekst(j_pole(wyn, "przyczyna")) : "", "przerwano_na_polecenie"));
@@ -1178,7 +1216,17 @@ static void test_odbiornik_z_prawdziwym_cyklem(void) {
     nowy_katalog();
     sciezka(p, sizeof p, "alarm.wav");
     zrob_wav(p, 1, 0, 1);
-    manifest_testowy("alarm.wav", "ALARM", 1000);
+    const char *manifest = manifest_testowy("alarm.wav", "ALARM", 1000);
+    j_wartosc *m = wczytaj_json(manifest);
+    j_wartosc *funkcje = j_pole_m(m, "funkcje");
+    j_bufor wpis = {0}, tresc = {0};
+    j_kanoniczny(j_pole(funkcje, "ALARM"), &wpis);
+    j_ustaw(funkcje, "ODWOLANIE", j_parsuj(wpis.dane, wpis.dl, NULL, 0));
+    j_kanoniczny(m, &tresc);
+    zapisz(manifest, tresc.dane, tresc.dl);
+    j_bufor_zwolnij(&tresc);
+    j_bufor_zwolnij(&wpis);
+    j_zwolnij(m);
     sciezka(wy, sizeof wy, "lineout.raw");
     snprintf(wyj_audio, sizeof wyj_audio, "{\"backend\":\"plik\",\"urzadzenie\":\"%s\",\"kanaly\":1,\"tempo_rzeczywiste\":1}", wy);
     konfiguracja_audio(wyj_audio, 100, 100);
@@ -1237,6 +1285,9 @@ static void test_fuzz_json(void) {
     SPRAWDZ(1);
 }
 
+#include "profil_iot.inc"
+#include "petla_iot.inc"
+
 int main(void) {
     struct {
         const char *nazwa;
@@ -1247,6 +1298,9 @@ int main(void) {
         {"podpis_iot_02", test_podpis_iot_02},
         {"terc_iot_04", test_terc_iot_04},
         {"czas", test_czas},
+        {"profil_iot_kontrakt", test_profil_iot_kontrakt},
+        {"profil_iot_pojemnosc", test_profil_iot_pojemnosc},
+        {"petla_iot_transport_i_odroczenie", test_petla_iot_transport_i_odroczenie},
         {"ocena", test_ocena},
         {"odbiornik_start_raz_iot_08", test_odbiornik_start_raz_iot_08},
         {"odbiornik_wyniki_i_restart", test_odbiornik_wyniki_i_restart},
@@ -1257,6 +1311,7 @@ int main(void) {
         {"wav", test_wav},
         {"pakiet_audio_04", test_pakiet_audio_04},
         {"cykl_pelny_audio_08", test_cykl_pelny_audio_08},
+        {"blad_i_limit_ptt", test_blad_i_limit_ptt},
         {"cykl_bledy_audio_09", test_cykl_bledy_audio_09},
         {"cykl_zawieszony_odtwarzacz_fun_06", test_cykl_zawieszony_odtwarzacz_fun_06},
         {"cykl_w_tle_i_sigterm", test_cykl_w_tle_i_sigterm},

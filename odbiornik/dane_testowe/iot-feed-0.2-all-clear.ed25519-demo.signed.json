@@ -1,0 +1,46 @@
+{
+  "profile": "PL-CAP-DIST-IOT",
+  "profileVersion": "0.2",
+  "environment": "demo",
+  "dictionaryVersion": "2026.2",
+  "generatedAt": "2026-06-12T13:14:00.000Z",
+  "sequence": 1781269920000,
+  "feedExpiresAt": "2026-06-12T13:14:10.000Z",
+  "activeCommands": [
+    {
+      "iotCommandId": "iot-allclear-11111111-1111-1111-1111-111111111111",
+      "commandType": "ALL_CLEAR",
+      "targetDeviceClass": "SIREN_CONTROLLER",
+      "signalCode": "SIREN_ALL_CLEAR_CONTINUOUS_3M",
+      "capIdentifier": "PL-CAP-RCB-20260612T131400-B2C3D4E5",
+      "capMsgType": "Cancel",
+      "capStatus": "Actual",
+      "capReferences": "rcb.alarm.soia.info,PL-CAP-RCB-20260612T131100-A1B2C3D4,2026-06-12T13:11:00+02:00",
+      "state": "Published",
+      "commandSequence": 1781269920000,
+      "replacesCommandIds": [],
+      "announcedCommandId": "iot-start-PL-CAP-RCB-20260612T131100-A1B2C3D4",
+      "area": {
+        "areaDesc": "rejon Legionowa, powiat legionowski",
+        "geocodes": [
+          {
+            "valueName": "PL-TERYT:TERC-POW",
+            "value": "1408"
+          }
+        ]
+      },
+      "actionNotBefore": "2026-06-12T13:14:00.000Z",
+      "actionNotAfter": "2026-06-12T13:19:00.000Z",
+      "createdAt": "2026-06-12T13:14:00.000Z"
+    }
+  ],
+  "eventWindow": [],
+  "signature": {
+    "alg": "Ed25519",
+    "kid": "iot-demo-2026",
+    "signedFields": [
+      "feed-without-signature"
+    ],
+    "value": "7tlyLVUVqwpFD6Ba2K8o13HHquejK7Z_eFU8DMnJundvlbbIvIOb5xVFMPTyGfv73RQIm3o4S6vsy8YFcKs0CA"
+  }
+}

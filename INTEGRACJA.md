@@ -19,8 +19,8 @@ sequenceDiagram
     A->>F: GET feed, opcjonalnie If-None-Match
     alt HTTP 200 z nowym feedem
         F-->>A: Podpisany JSON i ETag
-        A->>A: Weryfikacja profilu, czasu, sekwencji i podpisu
-        A->>A: Anulowania, kwalifikacja START według TERC i okna
+        A->>A: Podpis, tożsamość strumienia, czas i sekwencja
+        A->>A: Kwalifikacja według klasy, TERC, typu i okna
         A->>S: Zapis decyzji z identyfikatorem komendy
         opt Tryb wykonania i wolne, gotowe wyjście
             A->>W: Zlecenie dozwolonej funkcji lokalnej
@@ -39,13 +39,24 @@ sequenceDiagram
 
 | Co jest potrzebne | Gdzie to znaleźć i gdzie wpisać |
 |---|---|
-| Adres i wersje | Adres bazowy w `serwer`. Wersje obsługiwane przez kod w `wersje_profilu` i `wersje_slownika`. Porównaj je z `/profile`, `/dictionaries` i podpisanym feedem. |
+| Adres i wersje | Adres bazowy w `serwer`. Wybór jednej pary profilu i słownika w `profil_iot`. Porównaj je z `/profile`, `/dictionaries` i podpisanym feedem. |
 | Klucz i odcisk | Pobierz aktualny zestaw z `/public-key`. Zapisz PEM po potwierdzeniu `kid`, odcisku i okresu ważności osobnym kanałem u Operatora. Ustaw `klucze[].kid`, `plik_pem`, `odcisk_sha256` i, jeśli dotyczy, `wazny_do`. |
 | TERC punktu | Ustal gminę miejsca instalacji według eTERYT GUS i karty punktu. Wpisz siedem cyfr jako tekst w `terc`, z wiodącymi zerami. `2061011` w przykładzie oznacza Białystok. |
 | Stan | Wybierz trwały katalog dostępny dla konta usługi i wskaż `plik_stanu`. `inicjalizuj` utworzy plik i zapisze sekwencję oraz identyfikatory zastanych komend. |
 | Wyjście | Na stanowisku wybierz `wyjscie.typ=symulacja`. Dla docelowej konfiguracji ustal lokalną funkcję w DTR sterownika. W C tor audio wymaga również zatwierdzonego pakietu WAV i danych wyjścia audio/PTT. |
 
 Katalog adresów, odsyłacze do GUS, próbki i pochodzenie WAV są w [Źródłach](ZRODLA.md). Użyj plików [przykładowej konfiguracji Python](odbiornik/konfiguracja.przyklad.json) i [przykładowej konfiguracji C](odbiornik-c/konfiguracja.przyklad.json) jako szablonów. Ścieżka względna do PEM jest liczona od katalogu konfiguracji.
+
+### Wybór profilu i próba odwołania
+
+| `profil_iot` | Słownik i ścieżka | Znaczenie komend |
+|---|---|---|
+| `"0.1"` (domyślny) | `2026.1`, `/api/v1/iot/feed` | START uruchamia alarm. CANCEL_PENDING cicho anuluje wskazany oczekujący start. |
+| `"0.2"` | `2026.2`, `/api/v1/iot/0.2/feed` | Dodatkowo ALL_CLEAR z kodem `SIREN_ALL_CLEAR_CONTINUOUS_3M` wywołuje ciągły sygnał odwołania przez 180 s. Początek emisji musi przypaść w 300-sekundowym oknie decyzji. |
+
+`profile` i `dictionaries` są dostępne pod tym samym prefiksem co wybrany feed. Klucze obu profili publikuje `/api/v1/iot/public-key`. Konfiguracje starszego klienta z pojedynczymi wartościami `["0.1"]` i `["2026.1"]` nadal działają. Przy przejściu na 0.2 ustaw `"profil_iot": "0.2"`, usuń stare listy wersji i wskaż osobny `plik_stanu`. Przed włączeniem wyjścia zainicjalizuj stan w trybie obserwacji. W katalogu stanu C można współdzielić jeden fizyczny tor, dlatego lokalna blokada toru i potwierdzenie zwolnienia PTT muszą dotyczyć tej samej instalacji.
+
+Stanowisko `python3 odbiornik/stanowisko_testowe.py --katalog lab --scenariusz odwolanie` generuje profil 0.2 i klucz demo. Test automatyczny `make -C odbiornik-c e2e-180` odtwarza całą próbę. Wydanie dyspozycji w CAP_ALERT jest odrębną decyzją uprawnionego operatora, zależną od ustawień wdrożenia. [Kontrakt ALL_CLEAR](https://github.com/KGPSP/CAP_ALERT/blob/61b6baebd0d199a9f69a885e0a5da8e8a89d6a67/docs/adr/ADR-0164-dzwiekowe-odwolanie-alarmu-all-clear.md)
 
 ## 2. Sprawdź publiczny odczyt
 
@@ -75,13 +86,13 @@ Na podstawie konfiguracji `sprawdz` sprawdza bieżące metadane, połączenie, z
 
 ## 3. Przenieś reguły do własnego klienta
 
-1. Pobieraj feed z limitem czasu i rozmiaru, z walidacją TLS. Przetwarzaj nową treść przy HTTP 200 i oczekiwanym typie dokumentu. Wysyłaj `If-None-Match` tylko podczas ważności kopii powiązanej z zapisanym ETag. 304 nie zmienia jej terminu ważności. Dla 429 odczytaj `Retry-After`, a dla awarii stosuj odstępy między ponowieniami zgodne z ustaleniami z Operatorem.
-2. Sprawdź strukturę, uzgodniony profil, wersje, środowisko i `sequence`. Pobrany dokument oceń według aktualnego UTC po odbiorze. Przy `now >= feedExpiresAt` kopia jest nieważna. Limit czasu odtwarzania mierz zegarem monotonicznym.
-3. Usuń wyłącznie główne pole `signature` i zbuduj kanoniczne bajty JSON, sortując klucze obiektów i zachowując kolejność w tablicach. Weryfikuj `Ed25519`, `signedFields=["feed-without-signature"]` i podpis `value` zakodowany w base64url. Wybierz klucz tylko z zaufanej mapy po `signature.kid`. Porównaj wynik z podpisanym wektorem z [danych testowych](odbiornik/dane_testowe/).
-4. W `activeCommands` rozpatrz `CANCEL_PENDING` przed `START`. Anulowanie odnosi się do oczekującego startu wskazanego w `replacesCommandIds`. Uwzględnij także start wskazany w tym samym feedzie. Już rozpoczęty cykl ma własny przebieg. Kod `SIREN_CANCEL_PENDING` nie uruchamia dźwięku odwołania.
-5. `START` w tym profilu wymaga `SIREN_CONTROLLER`, `SIREN_ALARM_MODULATED_3M`, statusu `Actual`, stanu `Published`, zgodnego TERC i chwili startu w `actionNotBefore`–`actionNotAfter`. Odebrany wcześniej start można zanotować jako oczekujący i ocenić w kolejnej świeżej kopii. Dostarczenie dokumentu przed końcem okna pozostawia do sprawdzenia czas faktycznego startu.
-6. Przy kilku geokodach wystarczy jeden uznany kod obejmujący punkt. Dla `2061011` pasuje równy kod `2061011`, powiat `2061` lub województwo `20`. Gmina miejsko-wiejska z rodzajem `3` obejmuje własne części z rodzajami `4` i `5`. SIMC, ULIC i sześciocyfrowy TERC nie kwalifikują wyjścia. [Słownik i źródło TERC](ZRODLA.md)
-7. Zapisz decyzję pod `iotCommandId` przed przekazaniem zlecenia. Nowszy `sequence` może zawierać ten sam id. Zapisz wynik osobno, a po restarcie rozpoznaj próbę z wynikiem nieznanym. Przy zajętym torze zarejestruj zbieg komend. W obserwacji zapisuj kwalifikację bez wywoływania adaptera.
+1. Pobierz ograniczoną rozmiarem odpowiedź przez HTTPS. Przy 429 i 503 uwzględnij `Retry-After`. Odstęp liczy się od odbioru odpowiedzi.
+2. Po sparsowaniu JSON wybierz zaufany klucz po `signature.kid`. Sprawdź Ed25519 i dokładny zakres `["feed-without-signature"]` nad kanonicznym JSON z pominiętym głównym polem `signature`. [Wektory testowe](odbiornik/dane_testowe/)
+3. Sprawdź tożsamość strumienia, klasę i teren urządzenia, świeżość według aktualnego UTC oraz rosnącą sekwencję. W 0.2 zweryfikuj integralność wszystkich komend przed podjęciem decyzji.
+4. Sprawdź klasę i zawieranie TERC dla każdej komendy, również anulowania. Rozpatrz `CANCEL_PENDING`, następnie `START`, a w 0.2 także `ALL_CLEAR`. Odwołanie dźwiękowe działa niezależnie od lokalnej historii START. SIMC, ULIC i niepełny sześciocyfrowy TERC nie kwalifikują wyjścia.
+5. Zapisz identyfikatory przed przekazaniem poleceń do adaptera. W 0.2 zachowaj trwały ślad obsłużonych ID także po upływie retencji szczegółów. Po osiągnięciu limitu pojemności odbiornik odmawia nowych zleceń.
+6. Zajęty tor w profilu 0.2 odracza próbę. Po zwolnieniu sprawdź ważność koperty i okno polecenia ponownie. Odpowiedź 304 nie przedłuża ważności. Rozpoczęty sygnał kończy swój cykl.
+7. Wynik adaptera zapisz osobno. Po niepotwierdzonym OFF wstrzymaj następne starty. Skuteczność fizycznego odcięcia podlega próbie na urządzeniu.
 
 `feedExpiresAt`, okno startu i czas sygnału to trzy osobne wartości. Kwalifikacja wymaga ważnej kopii oraz ważnego okna. Rozpoczęty sygnał trwa przez nominalny czas po jego starcie. Szczegóły dotyczące aktualnego kodu i prób brzegowych są w [Weryfikacji](WERYFIKACJA.md).
 

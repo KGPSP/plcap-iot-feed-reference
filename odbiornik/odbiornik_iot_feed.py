@@ -30,6 +30,7 @@ import os
 import random
 import re
 import signal
+import shutil
 import ssl
 import subprocess
 import sys
@@ -39,7 +40,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -54,11 +56,16 @@ from cryptography.hazmat.primitives.serialization import (
 
 # Przewodnik integracji i źródła danych są w ../INTEGRACJA.md i ../ZRODLA.md.
 # Metadane Operatora podają wspierany kontrakt dla dystrybucji poleceń PL-CAP-DIST-IOT.
-WERSJA = "1.0.0"
+WERSJA = "1.1.0"
 PROFIL = "PL-CAP-DIST-IOT"
 ZAKRES_PODPISU = ["feed-without-signature"]
 START = "START"
 CANCEL_PENDING = "CANCEL_PENDING"
+ALL_CLEAR = "ALL_CLEAR"
+SYGNAL_ODWOLANIA = "SIREN_ALL_CLEAR_CONTINUOUS_3M"
+SLOWNIKI = {"0.1": "2026.1", "0.2": "2026.2"}
+LIMIT_ID = 50_000
+LIMIT_BAJTOW_ID = 4 * 1024 * 1024
 # Pary typu i kodu sygnału z profilu 0.1 i słownika 2026.1 (GET /api/v1/iot/dictionaries).
 PARY_KOMEND = {
     (START, "SIREN_ALARM_MODULATED_3M"),
@@ -68,7 +75,6 @@ CZAS_SYGNALU_S = 180.0  # alarm modulowany 3 min (załącznik do rozporządzenia
 RETENCJA = timedelta(hours=24)  # IOT-CONF-024
 MAKS_ODPOWIEDZ = 2 * 1024 * 1024
 ODSTEPY_AWARYJNE_S = (30.0, 60.0, 120.0)
-MAKS_RETRY_AFTER_S = 3600.0
 USER_AGENT = f"odbiornik-iot-feed-wariant-a/{WERSJA}"
 
 SCIEZKA_FEED = "/api/v1/iot/feed"
@@ -135,7 +141,9 @@ def obszar_obejmuje(kod_alertu: Any, kod_urzadzenia: Any) -> bool:
 
 
 def geokod_obejmuje(geokod: Any, kod_urzadzenia: str) -> bool:
-    if not isinstance(geokod, dict) or geokod.get("valueName") not in NAZWY_GEOKODOW_TERC:
+    if not isinstance(geokod, dict) or not isinstance(geokod.get("valueName"), str):
+        return False
+    if geokod["valueName"] not in NAZWY_GEOKODOW_TERC:
         return False  # PL-TERYT:SIMC, PL-TERYT:ULIC i inne rejestry są pomijane
     return obszar_obejmuje(geokod.get("value"), kod_urzadzenia)
 
@@ -287,7 +295,15 @@ class Konfiguracja:
     wyjscie: Dict[str, Any] = field(default_factory=lambda: {"typ": "symulacja"})
     dopusc_http_lokalny: bool = False
 
+    profil_iot: str = "0.1"
+
+    @property
+    def strumien(self) -> str:
+        return "|".join((self.srodowisko, self.profil_iot, SLOWNIKI[self.profil_iot]))
+
     def adres(self, sciezka: str) -> str:
+        if self.profil_iot == "0.2" and sciezka in (SCIEZKA_FEED, SCIEZKA_PROFIL, SCIEZKA_SLOWNIKI):
+            sciezka = sciezka.replace("/iot/", "/iot/0.2/")
         return self.serwer + sciezka
 
     def aktywne_klucze(self, teraz: datetime) -> Dict[str, Ed25519PublicKey]:
@@ -296,7 +312,7 @@ class Konfiguracja:
 
 _ZNANE_POLA = {
     "serwer", "srodowisko", "wersje_profilu", "wersje_slownika", "klasa_urzadzenia",
-    "terc", "klucze", "plik_stanu", "tryb", "okres_s", "timeout_s",
+    "terc", "klucze", "plik_stanu", "tryb", "okres_s", "profil_iot", "timeout_s",
     "max_rozjazd_zegara_s", "wyjscie", "dopusc_http_lokalny",
 }
 _HOSTY_LOKALNE = {"127.0.0.1", "localhost", "::1"}
@@ -380,16 +396,23 @@ def _wczytaj_klucze(lista: Any, katalog: Path) -> List[ZaufanyKlucz]:
     return wynik
 
 
-def _wczytaj_wyjscie(dane: Any) -> Dict[str, Any]:
+def _wczytaj_wyjscie(dane: Any, profil: str) -> Dict[str, Any]:
     if dane is None:
         return {"typ": "symulacja"}
     if not isinstance(dane, dict) or dane.get("typ") not in ("symulacja", "polecenie"):
         raise BladKonfiguracji("wyjscie.typ: dozwolone 'symulacja' albo 'polecenie'")
     if dane["typ"] == "polecenie":
-        for nazwa in ("start", "stop"):
+        programy = ["start", "stop"]
+        if profil == "0.2":
+            programy.append("odwolanie")
+        if "stan_toru" in dane:
+            programy.append("stan_toru")
+        for nazwa in programy:
             argv = dane.get(nazwa)
             if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
                 raise BladKonfiguracji(f"wyjscie.{nazwa}: wymagana lista argumentów programu (bez powłoki)")
+        if profil == "0.2" and dane["odwolanie"] == dane["start"]:
+            raise BladKonfiguracji("wyjscie.odwolanie musi osobno wybierać sygnał ciągły")
         _liczba(dane, "timeout_s", 10, 1, 60)
     return dict(dane)
 
@@ -433,15 +456,23 @@ def wczytaj_konfiguracje(sciezka: Path) -> Konfiguracja:
     plik_stanu = dane.get("plik_stanu")
     if not isinstance(plik_stanu, str) or not plik_stanu:
         raise BladKonfiguracji("plik_stanu: wymagana ścieżka trwałego pliku stanu")
-    for nazwa in ("srodowisko", "klasa_urzadzenia"):
-        if not isinstance(dane.get(nazwa), str) or not dane[nazwa]:
-            raise BladKonfiguracji(f"{nazwa}: wymagany tekst")
+    if dane.get("srodowisko") not in ("demo", "production"):
+        raise BladKonfiguracji("srodowisko: wymagane demo albo production")
+    if dane.get("klasa_urzadzenia") != "SIREN_CONTROLLER":
+        raise BladKonfiguracji("klasa_urzadzenia: wymagane SIREN_CONTROLLER")
+    profil = dane.get("profil_iot", "0.1")
+    if not isinstance(profil, str) or profil not in SLOWNIKI:
+        raise BladKonfiguracji("profil_iot: wymagane 0.1 albo 0.2")
+    for nazwa, wersja in (("wersje_profilu", profil), ("wersje_slownika", SLOWNIKI[profil])):
+        if nazwa in dane and dane[nazwa] != [wersja]:
+            raise BladKonfiguracji(f"{nazwa}: profil {profil} wymaga dokładnie [{wersja}]")
 
     return Konfiguracja(
         serwer=serwer,
         srodowisko=dane["srodowisko"],
-        wersje_profilu=_lista_tekstow(dane, "wersje_profilu"),
-        wersje_slownika=_lista_tekstow(dane, "wersje_slownika"),
+        profil_iot=profil,
+        wersje_profilu=[profil],
+        wersje_slownika=[SLOWNIKI[profil]],
         klasa_urzadzenia=dane["klasa_urzadzenia"],
         terc=terc,
         klucze=_wczytaj_klucze(dane.get("klucze"), katalog),
@@ -450,7 +481,7 @@ def wczytaj_konfiguracje(sciezka: Path) -> Konfiguracja:
         okres_s=okres,
         timeout_s=timeout,
         max_rozjazd_zegara_s=_liczba(dane, "max_rozjazd_zegara_s", 30, 1, 300),
-        wyjscie=_wczytaj_wyjscie(dane.get("wyjscie")),
+        wyjscie=_wczytaj_wyjscie(dane.get("wyjscie"), profil),
         dopusc_http_lokalny=dopusc,
     )
 
@@ -473,12 +504,26 @@ class Stan:
     obserwacje: Dict[str, Dict[str, str]] = field(default_factory=dict)
     utworzono: str = ""
 
-    WERSJA_STANU = 1
+    strumien: Optional[str] = None
+    tombstones: set = field(default_factory=set)
+
+    def przypisz_strumien(self, konf: Konfiguracja) -> None:
+        # Starszy plik pochodzi wyłącznie z klienta 0.1.
+        if self.strumien is None and konf.profil_iot == "0.1":
+            self.strumien = konf.strumien
+        if self.strumien != konf.strumien:
+            raise BladStanu("plik stanu należy do innego strumienia; zainicjalizuj osobny plik")
+
+    def obsluzona(self, cid: str) -> bool:
+        return cid in self.komendy or cid in self.tombstones
+
+    WERSJA_STANU = 2
 
     def do_json(self) -> dict:
         return {
-            "wersja_stanu": self.WERSJA_STANU,
+            "wersja_stanu": self.WERSJA_STANU if self.strumien else 1,
             "utworzono": self.utworzono,
+            **({"strumien": self.strumien, "tombstones": sorted(self.tombstones)} if self.strumien else {}),
             "ostatnia_sekwencja": self.ostatnia_sekwencja,
             "ostatni_etag": self.ostatni_etag,
             "feed_wygasa": self.feed_wygasa,
@@ -489,15 +534,27 @@ class Stan:
 
     @classmethod
     def z_json(cls, dane: Any) -> "Stan":
-        if not isinstance(dane, dict) or dane.get("wersja_stanu") != cls.WERSJA_STANU:
+        if not isinstance(dane, dict) or dane.get("wersja_stanu") not in (1, cls.WERSJA_STANU):
             raise BladStanu("nieobsługiwana wersja pliku stanu")
         sekwencja = dane.get("ostatnia_sekwencja")
         if not isinstance(sekwencja, int) or isinstance(sekwencja, bool) or sekwencja < 0:
             raise BladStanu("ostatnia_sekwencja uszkodzona")
-        slowniki = {n: dane.get(n, {}) for n in ("komendy", "oczekujace", "obserwacje")}
+        if dane["wersja_stanu"] == 2:
+            if (not isinstance(dane.get("strumien"), str)
+                    or any(k not in dane for k in ("tombstones", "komendy", "oczekujace", "obserwacje"))):
+                raise BladStanu("niekompletny stan strumienia")
+        elif "strumien" in dane or "tombstones" in dane:
+            raise BladStanu("niepoprawna tożsamość w historycznym stanie 0.1")
+        slowniki = {n: dane.get(n) for n in ("komendy", "oczekujace", "obserwacje")}
         if not all(isinstance(s, dict) for s in slowniki.values()):
             raise BladStanu("historia komend uszkodzona")
+        ids = dane.get("tombstones", [])
+        if not isinstance(ids, list) or not all(isinstance(x, str) and x for x in ids):
+            raise BladStanu("uszkodzony zapis trwałych identyfikatorów")
+        if not all(isinstance(r, dict) for d in slowniki.values() for r in d.values()):
+            raise BladStanu("uszkodzony rekord historii komend")
         return cls(
+            strumien=dane.get("strumien"), tombstones=set(ids),
             ostatnia_sekwencja=sekwencja,
             ostatni_etag=dane.get("ostatni_etag"),
             feed_wygasa=dane.get("feed_wygasa"),
@@ -509,12 +566,14 @@ class Stan:
         """Usuwa rekordy po okresie retencji. Nigdy nie zmienia ostatniej sekwencji."""
         for slownik in (self.komendy, self.oczekujace, self.obserwacje):
             for cid in [c for c, r in slownik.items() if _po_retencji(r, teraz)]:
+                if slownik is self.komendy and self.strumien and self.strumien.endswith("|0.2|2026.2"):
+                    self.tombstones.add(cid)
                 del slownik[cid]
 
 
 def _po_retencji(rekord: Dict[str, str], teraz: datetime) -> bool:
     try:
-        return czas_iso(rekord.get("zachowaj_do")) < teraz
+        return czas_iso(rekord.get("zachowaj_do")) <= teraz
     except ValueError:
         return False  # rekord bez czytelnej daty zostaje - lepiej dłużej niż krócej
 
@@ -548,12 +607,20 @@ def zapisz_stan(stan: Stan, sciezka: Path) -> None:
         finally:
             os.close(deskryptor)
     except OSError:
-        pass
+        raise BladStanu("nie potwierdzono trwałego zapisu katalogu stanu")
 
 
 # ---------------------------------------------------------------------------
 # 6. Ocena feedu - czysta funkcja, bez sieci i bez sterowania
 # ---------------------------------------------------------------------------
+
+def _jest_pojemnosc(stan: Stan, nowe_id) -> bool:
+    ids = stan.tombstones.union(stan.komendy, nowe_id)
+    bajty = len(json.dumps(list(ids), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if len(ids) * 5 >= LIMIT_ID * 4 or bajty * 5 >= LIMIT_BAJTOW_ID * 4:
+        log.warning("zdarzenie=POJEMNOSC_HISTORII id=%d bajty=%d", len(ids), bajty)
+    return len(ids) <= LIMIT_ID and bajty <= LIMIT_BAJTOW_ID
+
 
 @dataclass
 class Ocena:
@@ -594,6 +661,15 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
     """Weryfikuje feed i kwalifikuje komendy. Kolejność: reference-client.md."""
     if not isinstance(feed, dict):
         return Ocena(False, "niepoprawny_json")
+    podpis_ok, przyczyna = sprawdz_podpis(feed, konf.aktywne_klucze(teraz))
+    if not podpis_ok:
+        return Ocena(False, przyczyna)
+    if konf.srodowisko not in ("demo", "production") or konf.profil_iot not in SLOWNIKI:
+        return Ocena(False, "konfiguracja_strumienia")
+    if konf.klasa_urzadzenia != "SIREN_CONTROLLER" or not konf.terc or any(_kod(k) is None for k in konf.terc):
+        return Ocena(False, "konfiguracja_aktuatora")
+    if stan.strumien and stan.strumien != konf.strumien:
+        return Ocena(False, "inny_strumien_stanu")
     brak = [p for p in WYMAGANE_POLA_FEEDU if p not in feed]
     if brak:
         return Ocena(False, "brak_pol:" + ",".join(brak))
@@ -601,14 +677,14 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         return Ocena(False, f"inny_profil:{feed['profile']}")
     if feed["environment"] != konf.srodowisko:
         return Ocena(False, f"inne_srodowisko:{feed['environment']}")
-    if feed["profileVersion"] not in konf.wersje_profilu:
+    if feed["profileVersion"] != konf.profil_iot:
         return Ocena(False, f"nieobslugiwana_wersja_profilu:{feed['profileVersion']}")
-    if feed["dictionaryVersion"] not in konf.wersje_slownika:
+    if feed["dictionaryVersion"] != SLOWNIKI[konf.profil_iot]:
         return Ocena(False, f"nieobslugiwana_wersja_slownika:{feed['dictionaryVersion']}")
     if not isinstance(feed["activeCommands"], list) or not isinstance(feed["eventWindow"], list):
         return Ocena(False, "zla_struktura")
     sekwencja = feed["sequence"]
-    if not _int(sekwencja) or sekwencja < 0:
+    if not _int(sekwencja) or not 0 <= sekwencja <= 2 ** 53 - 1:
         return Ocena(False, "zla_sekwencja")
     try:
         wygasa = czas_iso(feed["feedExpiresAt"])
@@ -623,14 +699,26 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         return Ocena(False, "kopia_bez_zmian")
     if sekwencja < stan.ostatnia_sekwencja:
         return Ocena(False, "sekwencja_starsza_niz_zapisana")
-    podpis_ok, przyczyna = sprawdz_podpis(feed, konf.aktywne_klucze(teraz))
-    if not podpis_ok:
-        return Ocena(False, przyczyna)
+    if konf.profil_iot == "0.2":
+        for cmd in feed["activeCommands"]:
+            if not isinstance(cmd, dict) or not isinstance(cmd.get("iotCommandId"), str) or not cmd["iotCommandId"]:
+                return Ocena(False, "command-id-missing")
+            try:
+                od, do = _okno(cmd)
+            except (ValueError, KeyError):
+                return Ocena(False, "command-window-invalid")
+            if od > do:
+                return Ocena(False, "command-window-invalid")
+            if cmd.get("commandType") == ALL_CLEAR and do - od != timedelta(seconds=300):
+                return Ocena(False, "all-clear-window")
 
     # Dopiero po pełnej weryfikacji: kwalifikacja komend.
     ocena = Ocena(True, "ok", zachowaj_do=_horyzont_retencji(feed))
     komendy = [k for k in feed["activeCommands"] if isinstance(k, dict)]
     komendy.sort(key=lambda k: k["commandSequence"] if _int(k.get("commandSequence")) else float("inf"))
+
+    if konf.profil_iot == "0.2":
+        komendy.sort(key=lambda k: {CANCEL_PENDING: 0, START: 1, ALL_CLEAR: 2}.get(str(k.get("commandType")), 3))
 
     def pomin(komenda: dict, powod: str) -> None:
         ocena.pominiete.append((str(komenda.get("iotCommandId", "?")), powod))
@@ -642,7 +730,10 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
             return "komenda_niekompletna"
         if komenda["targetDeviceClass"] != konf.klasa_urzadzenia:
             return f"inna_klasa:{komenda['targetDeviceClass']}"
-        if (komenda["commandType"], komenda["signalCode"]) not in PARY_KOMEND:
+        if not komenda_obejmuje(komenda, konf.terc):
+            return "poza_obszarem"
+        para = (str(komenda["commandType"]), str(komenda["signalCode"]))
+        if para not in PARY_KOMEND and not (konf.profil_iot == "0.2" and para == (ALL_CLEAR, SYGNAL_ODWOLANIA)):
             return f"nieznana_para:{komenda['commandType']}/{komenda['signalCode']}"
         try:
             _okno(komenda)
@@ -657,11 +748,14 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         if komenda.get("commandType") != CANCEL_PENDING:
             continue
         cid = komenda.get("iotCommandId")
-        if cid in stan.komendy:
+        if isinstance(cid, str) and stan.obsluzona(cid):
             continue
         powod = podstawa(komenda)
         if powod:
             pomin(komenda, powod)
+            continue
+        if komenda["capStatus"] != "Actual":
+            pomin(komenda, f"capStatus:{komenda['capStatus']}")
             continue
         poczatek, koniec = _okno(komenda)
         if teraz < poczatek or teraz > koniec:
@@ -669,10 +763,11 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
             continue
         zastepowane = komenda["replacesCommandIds"]
         for rid in zastepowane if isinstance(zastepowane, list) else []:
-            if not isinstance(rid, str) or rid in stan.komendy:
+            if not isinstance(rid, str) or stan.obsluzona(rid):
                 continue  # nieznany albo już rozstrzygnięty START: no-op (IOT-CONF-032/034)
-            anulowane_teraz.add(rid)
-            if rid in stan.oczekujace or any(k.get("iotCommandId") == rid for k in komendy):
+            if (rid in stan.oczekujace and stan.oczekujace[rid].get("typ", START) == START) or any(k.get("iotCommandId") == rid and k.get("commandType") == START
+                                             and podstawa(k) is None for k in komendy):
+                anulowane_teraz.add(rid)
                 if rid not in ocena.anulowane:
                     ocena.anulowane.append(rid)
         ocena.przetworzone_anulowania.append(cid)
@@ -681,7 +776,7 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         if komenda.get("commandType") == CANCEL_PENDING:
             continue
         cid = komenda.get("iotCommandId")
-        if cid in stan.komendy or cid in anulowane_teraz:
+        if isinstance(cid, str) and (stan.obsluzona(cid) or cid in anulowane_teraz):
             continue
         powod = podstawa(komenda)
         if powod:
@@ -692,9 +787,6 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
             continue
         if komenda["state"] != "Published":
             pomin(komenda, f"state:{komenda['state']}")
-            continue
-        if not komenda_obejmuje(komenda, konf.terc):
-            pomin(komenda, "poza_obszarem")
             continue
         poczatek, koniec = _okno(komenda)
         if teraz < poczatek:
@@ -737,8 +829,19 @@ class WyjsciePolecenie:
     zwiera przekaźnik na wejściu programu alarmu modulowanego sterownika syreny.
     """
 
-    def __init__(self, start: List[str], stop: List[str], timeout_s: float = 10.0):
+    def __init__(self, start: List[str], stop: List[str], timeout_s: float = 10.0, odwolanie=None, stan_toru=None):
+        self._odwolanie = odwolanie
+        self._stan_toru = stan_toru
         self._start, self._stop, self._timeout = list(start), list(stop), timeout_s
+
+    def tor_zajety(self) -> bool:
+        if self._stan_toru is None:
+            return False
+        wynik = subprocess.run(self._stan_toru, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=self._timeout, check=False)
+        if wynik.returncode not in (0, 1):
+            raise RuntimeError(f"stan_toru zakończył się kodem {wynik.returncode}")
+        return wynik.returncode == 1
 
     def _wykonaj(self, argv: List[str], cid: str, sygnal: str) -> None:
         # To granica adaptera dostawcy. Program i argumenty pochodzą z konfiguracji punktu.
@@ -754,7 +857,14 @@ class WyjsciePolecenie:
             )
 
     def start(self, cid: str, sygnal: str) -> None:
-        self._wykonaj(self._start, cid, sygnal)
+        if sygnal == SYGNAL_ODWOLANIA:
+            if not self._odwolanie:
+                raise RuntimeError("brak wyjścia odwołania")
+            self._wykonaj(self._odwolanie, cid, sygnal)
+        elif sygnal == "SIREN_ALARM_MODULATED_3M":
+            self._wykonaj(self._start, cid, sygnal)
+        else:
+            raise RuntimeError("nieobsługiwany sygnał")
 
     def stop(self, cid: str) -> None:
         self._wykonaj(self._stop, cid, "")
@@ -762,7 +872,8 @@ class WyjsciePolecenie:
 
 def zbuduj_wyjscie(opis: Dict[str, Any]):
     if opis.get("typ") == "polecenie":
-        return WyjsciePolecenie(opis["start"], opis["stop"], float(opis.get("timeout_s", 10)))
+        return WyjsciePolecenie(opis["start"], opis["stop"], float(opis.get("timeout_s", 10)),
+                                opis.get("odwolanie"), opis.get("stan_toru"))
     return WyjscieSymulacja()
 
 
@@ -778,39 +889,61 @@ class SterownikSyreny:
         self._blokada = threading.Lock()
         self._aktywna: Optional[str] = None
         self._timer = None
+        self.niepotwierdzone_off = False
 
     def aktywna(self) -> Optional[str]:
         with self._blokada:
             return self._aktywna
 
+    def tor_zajety(self) -> bool:
+        if self.aktywna() or self.niepotwierdzone_off:
+            return True
+        stan_toru = getattr(self._wyjscie, "tor_zajety", None)
+        if stan_toru is None:
+            return False
+        try:
+            return stan_toru()
+        except (OSError, subprocess.SubprocessError, RuntimeError) as blad:
+            log.error("zdarzenie=STAN_TORU_NIEZNANY blad=%s", blad)
+            return True
+
     def uruchom(self, cid: str, sygnal: str) -> None:
         with self._blokada:
+            if self.niepotwierdzone_off:
+                raise RuntimeError("brak potwierdzenia OFF")
             if self._aktywna:
                 raise RuntimeError(f"syrena już aktywna ({self._aktywna})")
             try:
                 self._wyjscie.start(cid, sygnal)
+                timer = self._timer_factory(self._czas, self._koniec, args=(cid,))
+                timer.daemon = True
+                self._aktywna, self._timer = cid, timer
+                timer.start()
             except Exception:
+                self._timer = None
                 try:
-                    self._wyjscie.stop(cid)  # stan bezpieczny po nieudanym starcie
+                    self._wyjscie.stop(cid)
+                    self._aktywna = None
                 except Exception:
+                    self.niepotwierdzone_off = True
+                    self._aktywna = cid
                     log.exception("zdarzenie=BLAD_STOP_PO_NIEUDANYM_STARCIE komenda=%s", cid)
                 raise
-            self._aktywna = cid
-            timer = self._timer_factory(self._czas, self._koniec, args=(cid,))
-            timer.daemon = True
-            self._timer = timer
-            timer.start()
 
     def _koniec(self, cid: str) -> None:
         blad = None
-        try:
-            self._wyjscie.stop(cid)
-        except Exception as wyjatek:  # noqa: BLE001 - każdy błąd zakończenia musi być widoczny
-            blad = wyjatek
-            log.error("zdarzenie=BLAD_ZAKONCZENIA komenda=%s blad=%s", cid, wyjatek)
         with self._blokada:
-            if self._aktywna == cid:
-                self._aktywna, self._timer = None, None
+            if self._aktywna != cid:
+                return
+            try:
+                self._wyjscie.stop(cid)
+            except Exception as wyjatek:
+                blad = wyjatek
+                self.niepotwierdzone_off = True
+                log.error("zdarzenie=BLAD_ZAKONCZENIA komenda=%s blad=%s", cid, wyjatek)
+            else:
+                self._aktywna = None
+            self._timer = None
         if self._po_zakonczeniu:
             self._po_zakonczeniu(cid, blad is None, blad)
 
@@ -818,13 +951,16 @@ class SterownikSyreny:
         """Wyłącza wyjście (start usługi, zamknięcie). Zwraca ID przerwanej komendy."""
         with self._blokada:
             timer, cid = self._timer, self._aktywna
-            self._timer, self._aktywna = None, None
-        if timer:
-            timer.cancel()
-        try:
-            self._wyjscie.stop(cid or "-")
-        except Exception:
-            log.exception("zdarzenie=BLAD_STANU_BEZPIECZNEGO")
+            self._timer = None
+            if timer:
+                timer.cancel()
+            try:
+                self._wyjscie.stop(cid or "-")
+            except Exception as blad:
+                self.niepotwierdzone_off = True
+                raise RuntimeError("brak potwierdzenia stanu bezpiecznego OFF") from blad
+            self.niepotwierdzone_off = False
+            self._aktywna = None
         return cid
 
 
@@ -896,10 +1032,9 @@ def _retry_after(wartosc: Optional[str], teraz: datetime) -> Optional[float]:
         return None
     wartosc = wartosc.strip()
     if wartosc.isdigit():
-        return min(float(wartosc), MAKS_RETRY_AFTER_S)
+        return float(wartosc)
     try:
-        return min(max(0.0, (email.utils.parsedate_to_datetime(wartosc) - teraz).total_seconds()),
-                   MAKS_RETRY_AFTER_S)
+        return max(0.0, (email.utils.parsedate_to_datetime(wartosc) - teraz).total_seconds())
     except (TypeError, ValueError):
         return None
 
@@ -932,6 +1067,12 @@ class Odbiornik:
         self._losowosc = losowosc
         self._blokada = threading.RLock()
         self.stan = wczytaj_stan(konf.plik_stanu)
+        self.stan.przypisz_strumien(konf)
+        self._odroczona_kopia = None
+        self._partia = deque()
+        self._sekwencja_partii = 0
+        self._awaria_stanu = False
+        self._nie_pytaj_przed = 0.0
         if konf.tryb == "wykonanie":
             wyjscie = wyjscie if wyjscie is not None else zbuduj_wyjscie(konf.wyjscie)
         else:
@@ -942,7 +1083,11 @@ class Odbiornik:
 
     # -- stan ---------------------------------------------------------------
     def _zapisz(self) -> None:
-        zapisz_stan(self.stan, self.konf.plik_stanu)
+        try:
+            zapisz_stan(self.stan, self.konf.plik_stanu)
+        except (OSError, BladStanu) as blad:
+            self._awaria_stanu = True
+            raise BladStanu("nie potwierdzono zapisu stanu; wykonanie zablokowane") from blad
 
     def _rekord(self, decyzja: str, zachowaj_do: datetime, **dodatkowe: str) -> Dict[str, str]:
         rekord = {"decyzja": decyzja, "czas": iso(self.teraz()), "zachowaj_do": iso(zachowaj_do)}
@@ -986,57 +1131,88 @@ class Odbiornik:
     # -- jeden cykl -----------------------------------------------------------
     def jeden_cykl(self) -> float:
         """Pobiera i przetwarza feed raz. Zwraca czas do następnego pobrania [s]."""
-        # Ten punkt czasu decyduje o wysłaniu ETag. Ponowne użycie go do oceny po GET jest
-        # ograniczeniem wersji referencyjnej opisanym w ../WERYFIKACJA.md.
+        if self._awaria_stanu:
+            raise BladStanu("nie potwierdzono zapisu stanu; wykonanie zablokowane")
         teraz = self.teraz()
         etag = None
-        try:
-            if self.stan.ostatni_etag and self.stan.feed_wygasa and teraz < czas_iso(self.stan.feed_wygasa):
-                etag = self.stan.ostatni_etag  # wygasłej kopii nie odświeża się warunkowo
-        except ValueError:
-            etag = None
+        if self._odroczona_kopia:
+            poprzedni_feed, odroczony_etag = self._odroczona_kopia
+            if teraz < czas_iso(poprzedni_feed["feedExpiresAt"]):
+                etag = odroczony_etag
+            else:
+                log.warning("zdarzenie=BEZ_EMISJI powod=odroczona_kopia_wygasla")
+                self._odroczona_kopia = None
+        elif self.stan.ostatni_etag and self.stan.feed_wygasa:
+            if teraz < czas_iso(self.stan.feed_wygasa):
+                etag = self.stan.ostatni_etag
         try:
             odp = self.transport(self.konf.adres(SCIEZKA_FEED), naglowki_zadania(etag), self.konf.timeout_s)
         except BladSieci as blad:
+            self._porzuc_odroczone()
             return self._awaria("blad_sieci", str(blad))
 
+        teraz = self.teraz()
         if odp.status == 304:
-            log.debug("zdarzenie=HTTP_304 bez nowej treści")
             self._bledy = 0
+            # Lokalny zegar wznawia oczekującą kopertę niezależnie od odpowiedzi 304.
             return self.konf.okres_s
+        if odp.status != 200:
+            self._porzuc_odroczone()
         if odp.status == 429:
             czekaj = _retry_after(odp.naglowki.get("retry-after"), teraz) or self.konf.okres_s
             log.warning("zdarzenie=HTTP_429 retry_after=%.0f s - sprawdź liczbę urządzeń za wspólnym adresem", czekaj)
-            return max(czekaj, self.konf.okres_s)
+            czekaj = max(czekaj, self.konf.okres_s)
+            self._nie_pytaj_przed = time.monotonic() + czekaj
+            return czekaj
         if odp.status >= 500:
-            return self._awaria(f"http_{odp.status}", "serwer niedostępny; stare kopie nie są wykonywane")
+            czekaj = self._awaria(f"http_{odp.status}", "serwer niedostępny")
+            if odp.status == 503:
+                czekaj = max(czekaj, _retry_after(odp.naglowki.get("retry-after"), teraz) or 0)
+                self._nie_pytaj_przed = time.monotonic() + czekaj
+            return czekaj
         if odp.status == 406:
             return self._awaria("http_406", "serwer odrzucił format - sprawdź nagłówek Accept")
         if odp.status != 200:
             return self._awaria(f"http_{odp.status}", "błąd dostępu albo konfiguracji adresu")
         if not _jest_json(odp):
+            self._odroczona_kopia = None
             return self._awaria("nie_json", f"Content-Type={odp.naglowki.get('content-type')} (strona logowania? proxy?)")
 
         rozjazd = rozjazd_zegara(odp, teraz)
         if rozjazd is not None and abs(rozjazd) > self.konf.max_rozjazd_zegara_s:
+            self._odroczona_kopia = None
             log.error("zdarzenie=ZEGAR_NIEWIARYGODNY rozjazd=%.0f s - nowe wykonania zablokowane, sprawdź NTP", rozjazd)
             return self.konf.okres_s
 
         try:
             feed = wczytaj_json(odp.cialo)
         except ValueError as blad:
+            self._odroczona_kopia = None
             return self._awaria("zly_json", str(blad))
 
-        with self._blokada:
-            ocena = ocen_feed(feed, self.stan, self.konf, teraz)
-        self._bledy = 0
-        if not ocena.przyjety:
-            poziom = logging.DEBUG if ocena.powod == "kopia_bez_zmian" else logging.WARNING
-            log.log(poziom, "zdarzenie=FEED_ODRZUCONY powod=%s sekwencja=%s", ocena.powod,
-                    feed.get("sequence") if isinstance(feed, dict) else "?")
-            return self.konf.okres_s
-        self._zastosuj(ocena, feed, odp.naglowki.get("etag"))
+        self._przetworz(feed, odp.naglowki.get("etag"))
         return self.konf.okres_s
+
+    def _przetworz(self, feed, etag) -> None:
+        with self._blokada:
+            if self._awaria_stanu:
+                raise BladStanu("nie potwierdzono zapisu stanu; wykonanie zablokowane")
+            ocena = ocen_feed(feed, self.stan, self.konf, self.teraz())
+            self._bledy = 0
+            if not ocena.przyjety:
+                self._odroczona_kopia = None
+                poziom = logging.DEBUG if ocena.powod == "kopia_bez_zmian" else logging.WARNING
+                log.log(poziom, "zdarzenie=FEED_ODRZUCONY powod=%s sekwencja=%s", ocena.powod,
+                        feed.get("sequence") if isinstance(feed, dict) else "?")
+                return
+            if self._odroczona_kopia:
+                starsza, _ = self._odroczona_kopia
+                if feed["sequence"] < starsza["sequence"] or (feed["sequence"] == starsza["sequence"] and feed != starsza):
+                    log.warning("zdarzenie=FEED_ODRZUCONY powod=konflikt_odroczonej_sekwencji")
+                    return
+            self._odroczona_kopia = None
+            self._potwierdz_partie(feed, ocena)
+            self._zastosuj(ocena, feed, etag)
 
     def _awaria(self, powod: str, opis: str) -> float:
         indeks = min(self._bledy, len(ODSTEPY_AWARYJNE_S) - 1)
@@ -1054,72 +1230,167 @@ class Odbiornik:
         log.info("zdarzenie=KOMENDA_POMINIETA komenda=%s powod=%s", cid, powod)
 
     def _zastosuj(self, ocena: Ocena, feed: dict, etag: Optional[str]) -> None:
-        horyzont = ocena.zachowaj_do or (self.teraz() + RETENCJA)
-        with self._blokada:
-            stan = self.stan
-            for cid in ocena.anulowane:
-                stan.oczekujace.pop(cid, None)
-                stan.komendy[cid] = self._rekord("anulowana", horyzont)
-                log.warning("zdarzenie=START_ANULOWANY komenda=%s (CANCEL_PENDING przed startem)", cid)
-            for cid in ocena.przetworzone_anulowania:
-                stan.komendy[cid] = self._rekord("anulowanie_przetworzone", horyzont)
-            for cid in ocena.po_oknie:
-                stan.oczekujace.pop(cid, None)
-                stan.komendy[cid] = self._rekord("po_oknie", horyzont)
-                log.warning("zdarzenie=KOMENDA_PO_OKNIE komenda=%s (za późno na start - brak wykonania)", cid)
-            for komenda in ocena.oczekujace:
-                cid = komenda["iotCommandId"]
-                if cid not in stan.oczekujace:
-                    log.info("zdarzenie=KOMENDA_OCZEKUJE komenda=%s od=%s", cid, komenda["actionNotBefore"])
-                stan.oczekujace[cid] = self._rekord("oczekuje", horyzont,
-                                                    actionNotBefore=komenda["actionNotBefore"])
-            for cid, powod in ocena.pominiete:
-                self._loguj_raz(cid, powod)
-            stan.ostatnia_sekwencja = feed["sequence"]
-            stan.ostatni_etag = etag
-            stan.feed_wygasa = feed["feedExpiresAt"]
-            stan.przytnij(self.teraz())
-            self._zapisz()  # jeden trwały zapis: przyjęcie feedu i decyzje
-        log.debug("zdarzenie=FEED_PRZYJETY sekwencja=%s komend=%d", feed["sequence"], len(feed["activeCommands"]))
-        for komenda in ocena.do_uruchomienia:
-            self._wykonaj(komenda, horyzont)
+        nowy_profil = self.konf.profil_iot == "0.2"
+        if nowy_profil and self.konf.tryb == "wykonanie" and (self._partia or self.syrena.tor_zajety()):
+            self._odrocz(feed, etag)
+            return
+        stan = replace(self.stan, komendy=self.stan.komendy.copy(), oczekujace=self.stan.oczekujace.copy(),
+                       obserwacje=self.stan.obserwacje.copy(), tombstones=self.stan.tombstones.copy())
+        partia = []
+        horyzont = ocena.zachowaj_do
+        retencja = {}
+        if nowy_profil:
+            for komenda in feed["activeCommands"]:
+                retencja[komenda["iotCommandId"]] = czas_iso(komenda["actionNotAfter"]) + RETENCJA + timedelta(seconds=180)
+            nowe_id = set(ocena.anulowane + ocena.przetworzone_anulowania)
+            if self.konf.tryb == "wykonanie":
+                nowe_id.update(k["iotCommandId"] for k in ocena.do_uruchomienia)
+            if not _jest_pojemnosc(stan, nowe_id):
+                log.error("zdarzenie=FEED_ODRZUCONY powod=capacity-exceeded")
+                return
 
-    def _wykonaj(self, komenda: dict, horyzont: datetime) -> None:
-        cid, sygnal = komenda["iotCommandId"], komenda["signalCode"]
-        with self._blokada:
-            stan = self.stan
-            if self.konf.tryb != "wykonanie":
-                if cid not in stan.obserwacje:
-                    stan.obserwacje[cid] = self._rekord("zakwalifikowana_w_obserwacji", horyzont, sygnal=sygnal)
-                    self._zapisz()
-                    log.warning("zdarzenie=OBSERWACJA komenda=%s sygnal=%s - zakwalifikowana, wyjścia wyłączone",
-                                cid, sygnal)
-                return
-            aktywna = self.syrena.aktywna()
-            if aktywna:
-                stan.oczekujace.pop(cid, None)
-                stan.komendy[cid] = self._rekord("zbieg_z_aktywnym_sygnalem", horyzont, aktywna=aktywna)
-                self._zapisz()
-                log.warning("zdarzenie=ZBIEG_KOMEND komenda=%s aktywna=%s - sygnał nie jest przedłużany", cid, aktywna)
-                return
-            # Najpierw zapisujemy próbę pod iotCommandId. Gdy wynik zaginie podczas awarii,
-            # po restarcie zostaje ślad próby bez ponownego wywołania wyjścia.
+        for cid in ocena.anulowane:
+            ocz = stan.oczekujace.pop(cid, {})
+            termin = (czas_iso(ocz["zachowaj_do"]) if nowy_profil and "zachowaj_do" in ocz
+                      else retencja.get(cid, horyzont))
+            stan.komendy[cid] = self._rekord("anulowana", termin)
+            log.warning("zdarzenie=START_ANULOWANY komenda=%s", cid)
+        for cid in ocena.przetworzone_anulowania:
+            stan.komendy[cid] = self._rekord("anulowanie_przetworzone", retencja.get(cid, horyzont))
+        for cid in ocena.po_oknie:
             stan.oczekujace.pop(cid, None)
-            stan.komendy[cid] = self._rekord("w_trakcie", horyzont, sygnal=sygnal)
+            if not nowy_profil:
+                stan.komendy[cid] = self._rekord("po_oknie", horyzont)
+            self._loguj_raz(cid, "po_oknie")
+        for komenda in ocena.oczekujace:
+            cid = komenda["iotCommandId"]
+            if cid not in stan.oczekujace:
+                log.info("zdarzenie=KOMENDA_OCZEKUJE komenda=%s od=%s", cid, komenda["actionNotBefore"])
+            stan.oczekujace[cid] = self._rekord("oczekuje", retencja.get(cid, horyzont),
+                                                actionNotBefore=komenda["actionNotBefore"], typ=komenda["commandType"])
+        for cid, powod in ocena.pominiete:
+            self._loguj_raz(cid, powod)
+        for komenda in ocena.do_uruchomienia:
+            cid = komenda["iotCommandId"]
+            if stan.obsluzona(cid):
+                continue
+            sygnal = komenda["signalCode"]
+            termin = retencja.get(cid, horyzont)
+            if self.konf.tryb == "wykonanie":
+                stan.oczekujace.pop(cid, None)
+                stan.komendy[cid] = self._rekord("w_trakcie", termin, sygnal=sygnal)
+                partia.append(komenda)
+            elif cid not in stan.obserwacje:
+                stan.obserwacje[cid] = self._rekord("zakwalifikowana_w_obserwacji", termin, sygnal=sygnal)
+                log.warning("zdarzenie=OBSERWACJA komenda=%s sygnal=%s", cid, sygnal)
+
+        wygasa = czas_iso(feed["feedExpiresAt"])
+        stan.ostatnia_sekwencja = feed["sequence"]
+        stan.ostatni_etag = etag
+        stan.feed_wygasa = feed["feedExpiresAt"]
+        stan.przytnij(self.teraz())
+        if self.teraz() >= wygasa:
+            log.warning("zdarzenie=FEED_ODRZUCONY powod=feed_wygasl")
+            return
+        # Jedno atomowe zatwierdzenie kursora i wszystkich ID przed pierwszym adapterem.
+        self.stan = stan
+        self._zapisz()
+        self._sekwencja_partii = feed["sequence"]
+        self._partia.extend((k, wygasa) for k in partia)
+        log.debug("zdarzenie=FEED_PRZYJETY sekwencja=%s komend=%d", feed["sequence"], len(feed["activeCommands"]))
+        self._wykonaj_partie()
+
+    def _odrocz(self, feed: dict, etag: Optional[str]) -> None:
+        self._odroczona_kopia = feed, etag
+        log.info("zdarzenie=ODROCZONO powod=tor_zajety sekwencja=%s", feed["sequence"])
+
+    def _potwierdz_partie(self, feed: dict, ocena: Ocena) -> None:
+        """Potwierdza nadal oczekujące lokalne zlecenia, zachowując ich pierwotne okna."""
+        if not self._partia or feed["sequence"] <= self._sekwencja_partii:
+            return
+        self._sekwencja_partii = feed["sequence"]
+        aktywne = {}
+        for k in feed["activeCommands"]:
+            cid = k["iotCommandId"]
+            aktywne[cid] = None if cid in aktywne else k
+        poprawne_anulowania = set(ocena.przetworzone_anulowania)
+        anulowane = set()
+        for k in aktywne.values():
+            if k and k["iotCommandId"] in poprawne_anulowania and isinstance(k["replacesCommandIds"], list):
+                anulowane.update(x for x in k["replacesCommandIds"] if isinstance(x, str))
+
+        nowa_partia = deque()
+        zmiana = False
+        for komenda, wygasa in self._partia:
+            cid = komenda["iotCommandId"]
+            if komenda["commandType"] == START and cid in anulowane:
+                self.stan.komendy[cid]["decyzja"] = "anulowana"
+                log.warning("zdarzenie=START_ANULOWANY komenda=%s", cid)
+                zmiana = True
+                continue
+            kolejna = aktywne.get(cid)
+            if kolejna is not None and kolejna.keys() == komenda.keys():
+                # Dla START producent ustawia createdAt na generatedAt każdej kopii.
+                zmienne = {"commandSequence", "createdAt"} if komenda["commandType"] == START else {"commandSequence"}
+                if ({k: v for k, v in kolejna.items() if k not in zmienne}
+                        == {k: v for k, v in komenda.items() if k not in zmienne}):
+                    wygasa = czas_iso(feed["feedExpiresAt"])
+            nowa_partia.append((komenda, wygasa))
+        self._partia = nowa_partia
+        if zmiana:
             self._zapisz()
-            log.warning("zdarzenie=START_SYRENY komenda=%s sygnal=%s obszar=%s", cid, sygnal,
-                        komenda.get("area", {}).get("areaDesc", ""))
-            try:
-                self.syrena.uruchom(cid, sygnal)
-            except Exception as blad:  # noqa: BLE001
-                stan.komendy[cid]["decyzja"] = "blad_sterowania"
-                stan.komendy[cid]["blad"] = str(blad)[:200]
+
+    def _porzuc_odroczone(self):
+        self._odroczona_kopia = None
+        with self._blokada:
+            if self._partia:
+                while self._partia:
+                    komenda, _ = self._partia.popleft()
+                    self.stan.komendy[komenda["iotCommandId"]]["decyzja"] = "kanal_niedostepny_przed_wyjsciem"
                 self._zapisz()
-                log.error("zdarzenie=BLAD_STEROWANIA komenda=%s blad=%s (bez automatycznego ponowienia)", cid, blad)
+
+    def sprawdz_odroczenie(self) -> None:
+        """Zegar lokalny wznawia po zwolnieniu toru. Restart nie odtwarza kolejki zleceń."""
+        with self._blokada:
+            if self._awaria_stanu:
+                raise BladStanu("nie potwierdzono zapisu stanu")
+            self._wykonaj_partie()
+            if not self._odroczona_kopia:
                 return
-            if stan.komendy[cid]["decyzja"] == "w_trakcie":
-                stan.komendy[cid]["decyzja"] = "uruchomiono"
-                self._zapisz()
+            feed, etag = self._odroczona_kopia
+            if self.teraz() >= czas_iso(feed["feedExpiresAt"]):
+                log.warning("zdarzenie=BEZ_EMISJI powod=odroczona_kopia_wygasla")
+                self._odroczona_kopia = None
+            elif not self._partia and not self.syrena.tor_zajety():
+                self._przetworz(feed, etag)
+
+    def _wykonaj_partie(self) -> None:
+        while self._partia:
+            komenda, wygasa = self._partia[0]
+            cid, sygnal = komenda["iotCommandId"], komenda["signalCode"]
+            od, do = _okno(komenda)
+            rekord = self.stan.komendy[cid]
+            # Odczyt stanu adaptera może trwać. Sprawdzamy UTC również po jego zakończeniu.
+            zajety = self.syrena.tor_zajety()
+            teraz = self.teraz()
+            if teraz < od or teraz > do or teraz >= wygasa:
+                rekord["decyzja"] = "po_oknie"
+                self._loguj_raz(cid, "po_oknie_przed_wykonaniem")
+            elif zajety and self.konf.profil_iot == "0.2":
+                return
+            elif zajety:
+                rekord["decyzja"] = "zbieg_z_aktywnym_sygnalem"
+                log.warning("zdarzenie=ZBIEG_KOMEND komenda=%s", cid)
+            else:
+                try:
+                    self.syrena.uruchom(cid, sygnal)
+                    rekord["decyzja"] = "uruchomiono"
+                    log.warning("zdarzenie=START_SYRENY komenda=%s sygnal=%s", cid, sygnal)
+                except Exception as blad:
+                    rekord.update(decyzja="blad_sterowania", blad=str(blad)[:200])
+                    log.error("zdarzenie=BLAD_STEROWANIA komenda=%s blad=%s", cid, blad)
+            self._partia.popleft()
+            self._zapisz()
 
     # -- praca ciągła ----------------------------------------------------------
     def petla(self, stop: threading.Event) -> None:
@@ -1128,15 +1399,19 @@ class Odbiornik:
         while not stop.is_set():
             pozostalo = nastepny - time.monotonic()
             if pozostalo > 0:
-                stop.wait(pozostalo)
+                self.sprawdz_odroczenie()
+                # Stan toru ma osobny zegar; sprawdzanie go nie zagęszcza żądań HTTP.
+                stop.wait(min(pozostalo, 1.0 if self._odroczona_kopia or self._partia else 86400))
                 continue
             poczatek = time.monotonic()
             try:
                 opoznienie = self.jeden_cykl()
+            except BladStanu:
+                raise
             except Exception:  # noqa: BLE001 - błąd jednego cyklu nie może zatrzymać odbiornika
                 log.exception("zdarzenie=BLAD_CYKLU")
                 opoznienie = self._awaria("wyjatek", "szczegóły powyżej")
-            nastepny = poczatek + opoznienie
+            nastepny = max(poczatek + opoznienie, self._nie_pytaj_przed)
 
 
 # ---------------------------------------------------------------------------
@@ -1179,10 +1454,23 @@ def polecenie_klucz(serwer: str, zapisz_do: Optional[Path], transport=pobierz,
               f"({'zgodny z deklarowanym' if zgodny else 'NIEZGODNY z deklarowanym'})")
         if not zgodny:
             kod = 1
-        if zapisz_do and not wycofany:
+        if zapisz_do and zgodny and not wycofany:
+            kid = wpis.get("kid")
+            if not isinstance(kid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", kid):
+                print("      niepoprawna nazwa klucza do zapisu")
+                kod = 1
+                continue
             zapisz_do.mkdir(parents=True, exist_ok=True)
-            plik = zapisz_do / f"{wpis.get('kid')}.pem"
-            plik.write_text(wpis["publicKeyPem"].strip() + "\n", encoding="ascii")
+            plik = zapisz_do / f"{kid}.pem"
+            pem = wpis["publicKeyPem"].strip() + "\n"
+            try:
+                with plik.open("x", encoding="ascii") as nowy:
+                    nowy.write(pem)
+            except FileExistsError:
+                if plik.is_symlink() or not plik.is_file() or plik.read_text(encoding="ascii").strip() != pem.strip():
+                    print(f"      plik {plik} już istnieje i wymaga przeglądu")
+                    kod = 1
+                continue
             print(f"      zapisano: {plik}")
     print("\nPrzed wpisaniem klucza do konfiguracji potwierdź odcisk POZA tym kanałem "
           "(administrator KG PSP / koordynator SOIA). Odpowiedź serwera nie jest zatwierdzeniem.")
@@ -1247,6 +1535,11 @@ def polecenie_sprawdz(konf: Konfiguracja, transport=pobierz, teraz: Callable[[],
 
 def polecenie_inicjalizuj(konf: Konfiguracja, wymus: bool, transport=pobierz,
                           teraz: Callable[[], datetime] = teraz_utc) -> int:
+    with _zablokuj(konf.plik_stanu):
+        return _inicjalizuj_z_blokada(konf, wymus, transport, teraz)
+
+
+def _inicjalizuj_z_blokada(konf, wymus, transport, teraz):
     # Pierwszy odczyt wyznacza punkt startowy historii. Komendy obecne w kopii są zastane.
     sciezka = konf.plik_stanu
     poprzedni = None
@@ -1259,9 +1552,10 @@ def polecenie_inicjalizuj(konf: Konfiguracja, wymus: bool, transport=pobierz,
             poprzedni = wczytaj_stan(sciezka)
         except BladStanu as blad:
             log.warning("Poprzedni stan nieczytelny (%s) - historia zostanie odtworzona z bieżącego feedu", blad)
-        kopia = sciezka.with_name(f"{sciezka.name}.bak-{teraz().strftime('%Y%m%dT%H%M%SZ')}")
-        os.replace(sciezka, kopia)
-        print(f"Poprzedni plik stanu przeniesiono do {kopia}")
+        if poprzedni is not None:
+            poprzedni.przypisz_strumien(konf)
+        elif konf.profil_iot == "0.2":
+            raise BladStanu("uszkodzony stan 0.2: odtwórz kopię z trwałymi ID")
     odp = transport(konf.adres(SCIEZKA_FEED), naglowki_zadania(), konf.timeout_s)
     if odp.status != 200 or not _jest_json(odp):
         print(f"Nie można pobrać feedu: HTTP {odp.status}", file=sys.stderr)
@@ -1272,19 +1566,36 @@ def polecenie_inicjalizuj(konf: Konfiguracja, wymus: bool, transport=pobierz,
     if not ocena.przyjety:
         print(f"Feed odrzucony ({ocena.powod}) - stan nie został utworzony", file=sys.stderr)
         return 1
-    stan = poprzedni or Stan()
+    stan = poprzedni or Stan(strumien=konf.strumien)
     stan.utworzono = stan.utworzono or iso(chwila)
     stan.ostatnia_sekwencja = max(stan.ostatnia_sekwencja, feed["sequence"])  # nigdy nie maleje
-    stan.ostatni_etag = odp.naglowki.get("etag")
-    stan.feed_wygasa = feed["feedExpiresAt"]
+    if feed["sequence"] == stan.ostatnia_sekwencja:
+        stan.ostatni_etag = odp.naglowki.get("etag")
+        stan.feed_wygasa = feed["feedExpiresAt"]
     horyzont = ocena.zachowaj_do or chwila + RETENCJA
     zastane = 0
-    for komenda in feed["activeCommands"]:
-        cid = komenda.get("iotCommandId") if isinstance(komenda, dict) else None
-        if isinstance(cid, str) and cid not in stan.komendy:
+    pary = PARY_KOMEND | ({(ALL_CLEAR, SYGNAL_ODWOLANIA)} if konf.profil_iot == "0.2" else set())
+    kandydaci = [
+        k for k in feed["activeCommands"]
+        if feed["sequence"] == stan.ostatnia_sekwencja and isinstance(k, dict)
+        and isinstance(k.get("iotCommandId"), str) and k["iotCommandId"]
+        and (str(k.get("commandType")), str(k.get("signalCode"))) in pary
+        and k.get("targetDeviceClass") == konf.klasa_urzadzenia and komenda_obejmuje(k, konf.terc)
+    ]
+    if konf.profil_iot == "0.2" and not _jest_pojemnosc(stan, (k["iotCommandId"] for k in kandydaci)):
+        raise BladStanu("capacity-exceeded")
+    for komenda in kandydaci:
+        cid = komenda["iotCommandId"]
+        if konf.profil_iot == "0.2":
+            horyzont = czas_iso(komenda["actionNotAfter"]) + RETENCJA + timedelta(seconds=180)
+        if not stan.obsluzona(cid):
             stan.komendy[cid] = {"decyzja": "zastana_przy_inicjalizacji", "czas": iso(chwila),
                                  "zachowaj_do": iso(horyzont)}
             zastane += 1
+    if sciezka.exists():
+        kopia = sciezka.with_name(f"{sciezka.name}.bak-{teraz().strftime('%Y%m%dT%H%M%S%fZ')}")
+        shutil.copy2(sciezka, kopia)
+        print(f"Kopia poprzedniego stanu: {kopia}")
     zapisz_stan(stan, sciezka)
     print(f"Utworzono stan {sciezka}: sekwencja={stan.ostatnia_sekwencja}, "
           f"komendy zastane (nie zostaną wykonane)={zastane}")
@@ -1315,6 +1626,11 @@ def polecenie_uruchom(konf: Konfiguracja, raz: bool) -> int:
         try:
             if raz:
                 odbiornik.jeden_cykl()
+                # Jedno pobranie nadal pozwala zleconemu cyklowi zakończyć sygnał.
+                while odbiornik.syrena.aktywna() or odbiornik._odroczona_kopia or odbiornik._partia:
+                    if odbiornik.syrena.niepotwierdzone_off or stop.wait(0.25):
+                        break
+                    odbiornik.sprawdz_odroczenie()
             else:
                 odbiornik.petla(stop)
         finally:
@@ -1355,7 +1671,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if argumenty.polecenie == "inicjalizuj":
             return polecenie_inicjalizuj(konf, argumenty.wymus)
         return polecenie_uruchom(konf, argumenty.raz)
-    except (BladKonfiguracji, BladStanu, BladSieci) as blad:
+    except (BladKonfiguracji, BladStanu, BladSieci, RuntimeError, OSError) as blad:
         log.error("%s", blad)
         return 2
 

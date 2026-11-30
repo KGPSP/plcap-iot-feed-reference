@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 
+#define WERSJA_ODBIORNIKA "1.1.0"
 #define HTTP_MAKS_ODPOWIEDZ (2 * 1024 * 1024)
 
 typedef struct {

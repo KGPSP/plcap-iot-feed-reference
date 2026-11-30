@@ -6,6 +6,7 @@
 #   make e2e        - koniec do końca ze stanowiskiem testowym (Python)
 
 CC ?= cc
+PYTHON ?= python3
 CSTD = -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -D_XOPEN_SOURCE=700
 OSTRZEZENIA = -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Wno-format-truncation -Werror
 CFLAGS ?= -O2 -g
@@ -35,11 +36,12 @@ all: odbiornik-iot-feed
 odbiornik-iot-feed: $(RDZEN) $(PLATFORMA) src/main.c $(NAGLOWKI)
 	$(CC) $(CSTD) $(OSTRZEZENIA) $(CPPFLAGS) $(CFLAGS) -o $@ $(RDZEN) $(PLATFORMA) src/main.c $(LDFLAGS) $(LDLIBS)
 
-testy/testy: $(RDZEN) $(PLATFORMA) testy/testy.c $(NAGLOWKI)
+testy/testy: $(RDZEN) $(PLATFORMA) testy/testy.c $(wildcard testy/*.inc) $(NAGLOWKI)
 	$(CC) $(CSTD) $(OSTRZEZENIA) -Isrc $(CPPFLAGS) $(CFLAGS) -o $@ $(RDZEN) $(PLATFORMA) testy/testy.c $(LDFLAGS) $(LDLIBS)
 
 test: testy/testy odbiornik-iot-feed
 	./testy/testy
+	$(PYTHON) testy/inicjalizacja.py
 
 asan:
 	$(MAKE) clean
@@ -48,7 +50,10 @@ asan:
 e2e: odbiornik-iot-feed
 	./testy/e2e.sh
 
+e2e-180: odbiornik-iot-feed
+	$(PYTHON) ../testy/proba_180s.py
+
 clean:
 	rm -rf odbiornik-iot-feed testy/testy *.dSYM testy/*.dSYM
 
-.PHONY: all test asan e2e clean
+.PHONY: all test asan e2e e2e-180 clean

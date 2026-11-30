@@ -26,3 +26,6 @@ jobs:
       - name: Kompilacja C z ALSA i testy
         working-directory: odbiornik-c
         run: make ALSA=1 test
+      - name: Alarm i odwołanie przez pełne 180 sekund
+        working-directory: odbiornik-c
+        run: make ALSA=1 PYTHON=/usr/bin/python3 e2e-180

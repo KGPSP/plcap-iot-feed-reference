@@ -2,8 +2,7 @@
   "_opis": "Przykład: syrena KM PSP Białystok (TERC 2061011). Skopiuj do /etc/odbiornik-iot-feed/konfiguracja.json i uzupełnij według karty konfiguracji.",
   "serwer": "https://alarm.soia.info",
   "srodowisko": "production",
-  "wersje_profilu": ["0.1"],
-  "wersje_slownika": ["2026.1"],
+  "profil_iot": "0.1",
   "klasa_urzadzenia": "SIREN_CONTROLLER",
   "terc": ["2061011"],
   "klucze": [

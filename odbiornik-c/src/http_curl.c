@@ -8,7 +8,7 @@
 #include "http.h"
 #include "json.h"
 
-#define USER_AGENT "odbiornik-iot-feed-c-wariant-a/1.0.0"
+#define USER_AGENT "odbiornik-iot-feed-c-wariant-a/" WERSJA_ODBIORNIKA
 
 int http_globalny_start(void) {
     return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK ? 0 : -1;
