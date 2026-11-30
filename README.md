@@ -26,6 +26,7 @@ flowchart LR
 | Kod i podłączenie lokalnych poleceń `start` i `stop` | [Odbiornik w Pythonie](odbiornik/README.md) |
 | Kod C11, lokalny WAV, ALSA i PTT | [Odbiornik w C](odbiornik-c/README.md) |
 | Próby, wyniki i znane usterki | [Weryfikacja](WERYFIKACJA.md) |
+| Odbiór jednego egzemplarza na wydzielonym stanowisku | [Protokół pomiaru LINE OUT, PTT i ogranicznika](PROTOKOL-ODBIORU-SPRZETOWEGO.md) |
 | Zrzuty z pracy odbiorników i testu E2E | [Zrzuty z uruchomienia](WERYFIKACJA.md#zrzuty-z-uruchomienia) |
 
 Domyślny profil `0.1/2026.1` obsługuje alarm modulowany i ciche anulowanie oczekującego startu. Oba odbiorniki obsługują również profil `0.2/2026.2`. W tym strumieniu osobne podpisane polecenie `ALL_CLEAR` uruchamia lokalną funkcję `ODWOLANIE` na 180 s. Punkt może otrzymać odwołanie także wtedy, gdy pierwotny alarm ogłoszono innym kanałem.
