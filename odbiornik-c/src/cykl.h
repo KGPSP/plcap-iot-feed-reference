@@ -29,6 +29,7 @@ typedef struct {
     int64_t nie_pozniej_us; /* actionNotAfter (czas systemowy); 0 = bez ograniczenia */
     int bez_ptt;            /* odsłuch lokalny bez emisji zewnętrznej */
     int wymagaj_180;        /* eksploatacja: plik 180 s +/- 5 % */
+    int64_t nie_wczesniej_us; /* actionNotBefore, włącznie; 0 dla polecenia lokalnego */
 } cykl_zlecenie;
 
 typedef struct {
@@ -47,8 +48,11 @@ int cykl_wykonaj(const cykl_zlecenie *z, cykl_wynik *w);
 pid_t cykl_uruchom_w_tle(const cykl_zlecenie *z, char *blad, size_t dl_bledu);
 /* 1 = tor zajęty (blokadę trzyma działający nadzorca). */
 int cykl_tor_zajety(const char *katalog_roboczy);
+/* Marker istnieje od ostatniej próby ON aż do potwierdzenia OFF przez adapter. */
+int cykl_ptt_niepotwierdzone(const char *katalog);
+int cykl_potwierdz_off(const konf_t *konf, char *blad, size_t dl);
 int cykl_zapisz_wynik(const char *katalog_roboczy, const cykl_zlecenie *z, const cykl_wynik *w);
 /* Bezpieczna nazwa pliku wyniku dla identyfikatora komendy. */
-void cykl_nazwa_wyniku(const char *katalog_roboczy, const char *komenda, char *wyj, size_t dl);
+int cykl_nazwa_wyniku(const konf_t *k, const char *komenda, char *wyj, size_t dl);
 
 #endif

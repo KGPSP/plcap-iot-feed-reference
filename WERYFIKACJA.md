@@ -1,4 +1,4 @@
-# Próby integracyjne i otwarte usterki
+# Weryfikacja odbiorników Python i C
 
 Wynik próby zapisz z datą, wersją klienta, konfiguracją środowiska i dowodem. Przy wyniku dotyczącym wyjścia wpisz miejsce pomiaru. Przykładami są plik PCM, wirtualne urządzenie ALSA, tester wejścia i rzeczywisty LINE OUT.
 
@@ -24,6 +24,7 @@ python3 -m unittest -v test_odbiornik_iot_feed.py
 make test
 make asan
 make e2e
+make e2e-180
 
 # W katalogu odbiornik-c/ na Linuksie z libasound2-dev
 make clean
@@ -67,14 +68,31 @@ Odbiornik C potwierdza podpis oraz kwalifikuje ten sam `iotCommandId`, korzystaj
 | WAV | Oba pliki z publikacji PSP zgodne z manifestem. Po 1 440 000 ramek w szybkim zapisie C do pliku i porównaniu z niezależnym dekodowaniem. |
 | Tor fizyczny | Próby LINE OUT, PTT i ogranicznika sprzętowego pozostają do wykonania na konkretnym urządzeniu. |
 
-## Co wymaga poprawy przed wdrożeniem
+## Wynik ponownego sprawdzenia z 30 listopada 2026 r.
 
-| Obszar | Zachowanie przykładowego kodu | Co wykazać po poprawce |
-|---|---|---|
-| Ważność po pobraniu | C używa czasu sprzed żądania i przyjął podpisany pusty feed dostarczony po terminie. Python w `Odbiornik.jeden_cykl` również przekazuje czas sprzed żądania do kwalifikacji. | Odrzucenie odpowiedzi wygasłej przed oceną i kontrola okna przed faktycznym startem. |
-| PTT po błędzie `ON` w C | Gdy program zmienił stan atrapy na `ON` i zwrócił błąd, cykl wycofał audio i pominął wywołanie `OFF`. | Próba przywrócenia stanu bezpiecznego również po częściowym załączeniu. Osobny dowód działania ogranicznika sprzętowego. |
-| Limit PTT w C | Przy wolnym `OFF` atrapa pozostawała włączona przez 1467 ms przy limicie 800 ms. Wynik cyklu sygnalizował sukces. | Próba wolnego lub niedostępnego adaptera, z pomiarem stanu wyjścia i właściwym wynikiem. |
-| Kompletność pakietu w C | `pakiet` sprawdza wpisy obecne w manifeście. Zwrócił `0` dla pakietu bez `ALARM` oraz dla pakietu bez `ODWOLANIE`. | Jawne sprawdzenie wymaganych funkcji przed odbiorem pakietu. |
-| Tryb plikowy w czasie rzeczywistym w C | Na macOS watchdog po 181 s przerwał zapis pliku nominalnie 180-sekundowego. Próba z tolerancją 5 s zapisała komplet po 183,13 s. | Pomiar stabilnego tempa odtwarzania. Osobno sprawdź zachowanie ALSA na docelowej karcie. |
+Punktem odniesienia jest `KGPSP/CAP_ALERT@61b6baebd0d199a9f69a885e0a5da8e8a89d6a67`. Sprawdzono dwa strumienie, `0.1/2026.1` i `0.2/2026.2`. Pierwotne ustalenia dotyczyły wersji odbiorników `1b09c266`. [Checklista odbiornika](https://github.com/KGPSP/CAP_ALERT/blob/61b6baebd0d199a9f69a885e0a5da8e8a89d6a67/docs/standards/iot/conformance-checklist.md) · [Raport poprzedniej wersji](https://github.com/KGPSP/plcap-iot-feed-reference/blob/1b09c26612fb8e9be2d4eea6b26cc9299f19b37c/WERYFIKACJA.md)
 
-Pierwsza próba `make e2e` na macOS zakończyła się brakiem `START_CYKLU`. Stanowisko może zmienić listę poleceń w tym samym pięciosekundowym oknie sekwencji. Odbiornik odrzuca kopię o zapisanej już sekwencji. Po pojawieniu się nowszej sekwencji powtórka przeszła. [Wspólna próba obu odbiorników](INTEGRACJA.md#4-uruchom-obie-implementacje-na-tym-samym-stanowisku) czeka na zmianę okna.
+| Co sprawdzono | Wynik |
+|---|---|
+| Python na macOS ARM64 | 81 testów offline zaliczonych w każdym z dwóch przebiegów, Python 3.9.6 i 3.14.7. Dwa opcjonalne odczyty z publicznej usługi pominięto. |
+| C na macOS ARM64 | 366 asercji w każdym przebiegu, Clang, GCC 16 oraz Clang z ASan/UBSan. Osobny test CLI sprawdził zachowanie poprzedniego stanu przy 503 i zajętej blokadzie. Krótka próba przez lokalny serwer dała jeden cykl i komplet 16 000 ramek PCM. |
+| Producent CAP_ALERT | 87 testów jednostkowych klienta i generatora oraz 15 testów integracyjnych feedu odwołania na osobnej bazie PostgreSQL 16.16. Zaliczono też cztery wybrane testy domeny, trasy operatora i audytu. W dodatkowej próbie oryginalna usługa domenowa CAP_ALERT opublikowała Cancel i zapisała jedną jawną decyzję powiązaną z pierwotnym alarmem. Użyto uprawnionego operatora testowego. Przy wyłączonej funkcji rzeczywisty handler zwrócił podpisany feed 0.2 bez ALL_CLEAR. Po włączeniu funkcji obaj odbiorcy przez lokalny HTTP rozpoznali identyfikator tej samej decyzji. Profil 0.1 pominął odwołanie, a warunkowy GET zwrócił 304. W chwili wejścia do atrapy wyjścia Python miał już na dysku ID, sekwencję i ETag tej rzeczywistej decyzji. [Test producenta](https://github.com/KGPSP/CAP_ALERT/blob/61b6baebd0d199a9f69a885e0a5da8e8a89d6a67/tests/integration/iot-all-clear-feed.test.ts) |
+| Adresowanie i ważność | Błędny podpis wygrywa z błędem metadanych. Obcy TERC i status ćwiczebny nie anulują lokalnego START. Wygasła podczas GET koperta pozostawia poprzedni kursor. Przed wyjściem odbiornik sprawdza jeszcze TTL i obie granice okna. |
+| Stan i przerwy w pracy | Sekwencja, ETag i ID całej zakwalifikowanej partii są zapisywane przed wywołaniem adaptera. Brak historii powoduje odmowę normalnego startu. Sprawdzono zachowanie po restarcie, oddzielenie strumieni, limity historii 0.2, jednorazowość ID po upływie retencji oraz ponowienia 429 i 503. |
+| Zbieg poleceń | Na zegarze testowym świeże podpisane kopie potwierdzały oczekujące ALL_CLEAR w czasie 180-sekundowego START. Po zwolnieniu toru nastąpiło jedno odwołanie w pierwotnym oknie 300 s. Testy obejmują również wygaśnięcie, obcą adresację oraz ciche anulowanie oczekującego START. |
+| Wyjście | Oba odbiorniki blokują kolejne starty przy niepotwierdzonym wyłączeniu. W C atrapa sprawdza częściowy błąd ON, nieudany OFF i spóźnione potwierdzenie OFF. Kontrola pakietu wymaga obu funkcji. |
+
+### Próba obu sygnałów przez 180 s
+
+`make -C odbiornik-c e2e-180` uruchamia cztery niezależne odbiorniki na loopbacku. Wszystkie adaptery zapisują wyłącznie pliki. W Pythonie próba mierzy czas od wywołania właściwego programu do STOP. W C obejmuje także odczyt WAV, PTT, czas przed i po odtwarzaniu oraz porównanie wszystkich próbek wyjściowych. Po restarcie test sprawdza dziennik atrapy pod kątem drugiego wywołania. [Kod próby](testy/proba_180s.py)
+
+W osobnym przebiegu koperty utworzyły oryginalne funkcje producenta `buildIotFeed`, `buildAllClearCommand` i `signIotFeed` z kluczem demo. Do wersji C podano oba WAV opublikowane przez KP PSP w Iławie. Ich rozmiary i SHA-256 zgadzały się z manifestem `syreny_v20250528`. PCM z każdego pełnego cyklu porównano bajt po bajcie z niezależnie zdekodowanym mono S16LE. Czas trwania sygnału w PCM wynosił 180,000 s. Czasy na atrapie obejmują również pracę adaptera oraz w C czasy Tpre i Tpost. [Źródło WAV](ZRODLA.md#wav-i-pochodzenie-pakietu) · [Manifest](odbiornik-c/pakiety/syreny_v20250528/manifest.json)
+
+| Odbiornik i polecenie | Czas na atrapie | Wynik cyklu | Ślad wyjściowy |
+|---|---:|---|---|
+| Python START | 180,100 s | Jedno wywołanie programu alarmu modulowanego i jeden STOP | Dziennik atrapy z ID i kodem sygnału |
+| Python ALL_CLEAR | 180,097 s | Jedno wywołanie programu odwołania i jeden STOP, również bez wcześniejszego START | Dziennik atrapy z ID i kodem sygnału |
+| C START | 180,335 s | 1 440 000 z 1 440 000 ramek | SHA-256 PCM `258c44cabcbf82ffe6412ec3fc05dac8b6c1d6e4ee90483f7347ca7afa776eb3` |
+| C ALL_CLEAR | 180,377 s | 1 440 000 z 1 440 000 ramek | SHA-256 PCM `1edf8c5e5f2a54bb2ead01f9469b99b453e356ace94fb1c8f67d6565374c4d90` |
+
+Każdy z czterech odbiorników po ponownym uruchomieniu zachował pojedynczą emisję. Poziom i przebieg sygnału na fizycznym LINE OUT, faktyczne styki PTT i działanie sprzętowego ogranicznika wymagają pomiaru na urządzeniu. Stan funkcji ALL_CLEAR w instalacji produkcyjnej nie był przedmiotem tych prób.

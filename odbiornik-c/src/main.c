@@ -19,6 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "cykl.h"
@@ -139,7 +140,7 @@ static int polecenie_sprawdz(const konf_t *k) {
     http_odp_t odp;
     int ok = 1;
     kr_wpis klucze[K_MAKS_KLUCZY];
-    snprintf(url, sizeof url, "%s%s", k->serwer, SCIEZKA_PROFIL);
+    snprintf(url, sizeof url, "%s%s", k->serwer, konf_v02(k) ? "/api/v1/iot/0.2/profile" : SCIEZKA_PROFIL);
     j_wartosc *p = pobierz_json(url, k->timeout_s, &odp, blad, sizeof blad);
     http_odp_zwolnij(&odp);
     if (p) {
@@ -152,7 +153,7 @@ static int polecenie_sprawdz(const konf_t *k) {
         ok &= wynik_linia(0, "profil: %s", blad);
     }
     j_zwolnij(p);
-    snprintf(url, sizeof url, "%s%s", k->serwer, SCIEZKA_SLOWNIKI);
+    snprintf(url, sizeof url, "%s%s", k->serwer, konf_v02(k) ? "/api/v1/iot/0.2/dictionaries" : SCIEZKA_SLOWNIKI);
     p = pobierz_json(url, k->timeout_s, &odp, blad, sizeof blad);
     http_odp_zwolnij(&odp);
     const char *slownik = j_tekst(j_pole(p, "dictionaryVersion"));
@@ -170,7 +171,7 @@ static int polecenie_sprawdz(const konf_t *k) {
     ok &= wynik_linia(zna, "serwer podpisuje kluczem %s; w konfiguracji aktywnych kluczy: %zu", biezacy ? biezacy : "?", n_kl);
     j_zwolnij(p);
 
-    snprintf(url, sizeof url, "%s%s", k->serwer, SCIEZKA_FEED);
+    snprintf(url, sizeof url, "%s%s", k->serwer, odb_sciezka_feedu(k));
     if (http_pobierz(NULL, url, NULL, k->timeout_s, &odp, blad, sizeof blad)) {
         wynik_linia(0, "pobranie feedu: %s", blad);
         return 1;
@@ -247,10 +248,11 @@ static int polecenie_pakiet(const konf_t *k) {
         return 1;
     }
     printf("Pakiet %s (%s), funkcji: %zu\n", p.wersja, k->audio.pakiet, p.n);
-    for (size_t i = 0; i < p.n; i++) {
+    const char *wymagane[] = {"ALARM", "ODWOLANIE"};
+    for (size_t i = 0; i < 2; i++) {
         pakiet_plik pp;
-        int wynik = pakiet_sprawdz(&p, p.wpisy[i].funkcja, !k->dopusc_http_lokalny, &pp, blad, sizeof blad) == 0;
-        ok &= wynik_linia(wynik, "%s -> %s %s", p.wpisy[i].funkcja, p.wpisy[i].nazwa, wynik ? "(rozmiar, SHA-256, dekodowanie, parametry, czas zgodne)" : blad);
+        int wynik = pakiet_sprawdz(&p, wymagane[i], !k->dopusc_http_lokalny, &pp, blad, sizeof blad) == 0;
+        ok &= wynik_linia(wynik, "%s -> %s %s", wymagane[i], wynik ? pp.wpis->nazwa : "-", wynik ? "(rozmiar, SHA-256, dekodowanie, parametry, czas zgodne)" : blad);
         if (wynik) {
             drukuj_analize(&pp.wav);
             pakiet_plik_zwolnij(&pp);
@@ -312,21 +314,22 @@ static int polecenie_inicjalizuj(const konf_t *k, int wymus) {
     char url[320], blad[256];
     int brak = 0;
     j_wartosc *poprzedni = stan_wczytaj(k->plik_stanu, &brak, blad, sizeof blad);
-    if (!brak) {
-        if (!wymus) {
-            fprintf(stderr, "Plik stanu %s już istnieje. Ponowna inicjalizacja wymaga --wymus i decyzji uprawnionej obsługi.\n",
-                    k->plik_stanu);
-            j_zwolnij(poprzedni);
-            return 2;
-        }
-        char kopia[K_SCIEZKA + 32], znacznik[32];
-        czas_iso_formatuj(czas_systemowy_us(), znacznik);
-        snprintf(kopia, sizeof kopia, "%s.bak-%s", k->plik_stanu, znacznik);
-        rename(k->plik_stanu, kopia);
-        printf("Poprzedni plik stanu przeniesiono do %s\n", kopia);
+    if (!brak && !wymus) {
+        fprintf(stderr, "Plik stanu %s już istnieje. Ponowna inicjalizacja wymaga --wymus.\n", k->plik_stanu);
+        j_zwolnij(poprzedni);
+        return 2;
+    }
+    if (!brak && !poprzedni && konf_v02(k)) {
+        fprintf(stderr, "Nie można odtworzyć trwałej historii strumienia 0.2: %s\n", blad);
+        return 1;
+    }
+    if (poprzedni && stan_przypnij(poprzedni, k, 0, blad, sizeof blad)) {
+        fprintf(stderr, "%s\n", blad);
+        j_zwolnij(poprzedni);
+        return 1;
     }
     http_odp_t odp;
-    snprintf(url, sizeof url, "%s%s", k->serwer, SCIEZKA_FEED);
+    snprintf(url, sizeof url, "%s%s", k->serwer, odb_sciezka_feedu(k));
     if (http_pobierz(NULL, url, NULL, k->timeout_s, &odp, blad, sizeof blad) || odp.status != 200) {
         fprintf(stderr, "Nie można pobrać feedu: %s\n", odp.status ? "HTTP" : blad);
         http_odp_zwolnij(&odp);
@@ -336,6 +339,13 @@ static int polecenie_inicjalizuj(const konf_t *k, int wymus) {
     int64_t teraz = czas_systemowy_us();
     j_wartosc *feed = j_parsuj(odp.cialo, odp.dl, blad, sizeof blad), *pusty = stan_nowy(teraz);
     ocena_t oc;
+    if (!pusty || stan_przypnij(pusty, k, 1, blad, sizeof blad)) {
+        j_zwolnij(poprzedni);
+        j_zwolnij(pusty);
+        j_zwolnij(feed);
+        http_odp_zwolnij(&odp);
+        return 1;
+    }
     ocen_feed(feed, pusty, k, teraz, &oc);
     if (!oc.przyjety) {
         fprintf(stderr, "Feed odrzucony (%s) - stan nie został utworzony\n", oc.powod);
@@ -349,22 +359,60 @@ static int polecenie_inicjalizuj(const konf_t *k, int wymus) {
     j_wartosc *stan = poprzedni ? poprzedni : pusty;
     long long seq = 0;
     j_calkowita(j_pole(feed, "sequence"), &seq);
-    if (seq > stan_sekwencja(stan)) j_ustaw(stan, "ostatnia_sekwencja", j_nowa_liczba(seq)); /* nigdy nie maleje */
-    j_ustaw(stan, "ostatni_etag", odp.etag[0] ? j_nowy_tekst(odp.etag) : j_nowy(J_NULL));
-    j_ustaw_tekst(stan, "feed_wygasa", j_tekst(j_pole(feed, "feedExpiresAt")));
+    int kod = -1;
     const j_wartosc *komendy = j_pole(feed, "activeCommands");
-    size_t zastane = 0;
+    const char **ids = calloc(komendy->n_el ? komendy->n_el : 1, sizeof *ids);
+    if (!ids) goto koniec;
+    size_t n = 0;
     for (size_t i = 0; i < komendy->n_el; i++) {
         const char *id = j_tekst(j_pole(komendy->el[i], "iotCommandId"));
-        if (id && !stan_rekord(stan, "komendy", id)) {
-            j_ustaw(stan_sekcja(stan, "komendy"), id, stan_nowy_rekord("zastana_przy_inicjalizacji", teraz, oc.zachowaj_do_us));
+        if (id && ocena_lokalna(komendy->el[i], k)) ids[n++] = id;
+    }
+    int ostrz = 0;
+    if (konf_v02(k) && stan_pojemnosc(stan, ids, n, &ostrz)) {
+        fprintf(stderr, "capacity-exceeded\n");
+        goto koniec;
+    }
+    if (ostrz) fprintf(stderr, "Wykorzystano co najmniej 80%% pojemności historii.\n");
+    if (seq < stan_sekwencja(stan)) {
+        fprintf(stderr, "Feed starszy od zachowanego stanu.\n");
+        goto koniec;
+    }
+    if (j_ustaw(stan, "ostatnia_sekwencja", j_nowa_liczba(seq)) ||
+        j_ustaw(stan, "ostatni_etag", odp.etag[0] ? j_nowy_tekst(odp.etag) : j_nowy(J_NULL)) ||
+        j_ustaw_tekst(stan, "feed_wygasa", j_tekst(j_pole(feed, "feedExpiresAt")))) goto koniec;
+    size_t zastane = 0;
+    for (size_t i = 0; i < komendy->n_el; i++) {
+        const j_wartosc *komenda = komendy->el[i];
+        const char *id = j_tekst(j_pole(komenda, "iotCommandId"));
+        if (id && ocena_lokalna(komenda, k) && !stan_obsluzone(stan, id)) {
+            int64_t termin = ocena_retencja(komenda, k, oc.zachowaj_do_us);
+            if (j_ustaw(stan_sekcja(stan, "komendy"), id, stan_nowy_rekord("zastana_przy_inicjalizacji", teraz, termin)))
+                goto koniec;
             zastane++;
         }
     }
-    int kod = stan_zapisz(stan, k->plik_stanu, blad, sizeof blad);
+    int64_t wygasa;
+    if (czas_iso_parsuj(j_tekst(j_pole(feed, "feedExpiresAt")), &wygasa) || czas_systemowy_us() >= wygasa) {
+        fprintf(stderr, "Kopia wygasła podczas inicjalizacji.\n");
+        goto koniec;
+    }
+    if (!brak) {
+        char kopia[K_SCIEZKA + 64], znacznik[32];
+        czas_iso_formatuj(czas_systemowy_us(), znacznik);
+        snprintf(kopia, sizeof kopia, "%s.bak-%s-%ld", k->plik_stanu, znacznik, (long)getpid());
+        if (link(k->plik_stanu, kopia)) {
+            fprintf(stderr, "Nie można utworzyć kopii poprzedniego stanu: %s\n", strerror(errno));
+            goto koniec;
+        }
+        printf("Poprzedni stan zachowano w %s\n", kopia);
+    }
+    kod = stan_zapisz(stan, k->plik_stanu, blad, sizeof blad);
     if (kod) fprintf(stderr, "%s\n", blad);
     else printf("Utworzono stan %s: sekwencja=%lld, komendy zastane (nie zostaną wykonane)=%zu\n", k->plik_stanu,
                 stan_sekwencja(stan), zastane);
+koniec:
+    free(ids);
     ocena_zwolnij(&oc);
     j_zwolnij(feed);
     j_zwolnij(pusty);
@@ -383,7 +431,7 @@ static int polecenie_odtworz(const konf_t *k, const char *funkcja, int bez_ptt) 
         return 2;
     }
     snprintf(id, sizeof id, "lokalne-%lld", (long long)(czas_systemowy_us() / US_NA_S));
-    cykl_zlecenie z = {k, id, funkcja, 0, bez_ptt, !k->dopusc_http_lokalny};
+    cykl_zlecenie z = {k, id, funkcja, 0, bez_ptt, !k->dopusc_http_lokalny, 0};
     int kod = cykl_wykonaj(&z, &w);
     printf("wynik: %s (%s), czas audio %lld ms, ramek %zu/%zu\n", w.wynik, w.przyczyna, w.czas_audio_ms, w.ramek,
            w.ramek_pliku);
@@ -391,17 +439,10 @@ static int polecenie_odtworz(const konf_t *k, const char *funkcja, int bez_ptt) 
 }
 
 static int polecenie_uruchom(const konf_t *k, int raz) {
-    char blokada_sciezka[K_SCIEZKA + 8], blad[256];
+    char blad[256];
     odbiornik_t o;
-    snprintf(blokada_sciezka, sizeof blokada_sciezka, "%s.lock", k->plik_stanu);
-    int blokada = open(blokada_sciezka, O_RDWR | O_CREAT, 0600);
-    if (blokada < 0 || flock(blokada, LOCK_EX | LOCK_NB) != 0) {
-        dz(D_ERROR, "inna instancja odbiornika używa pliku stanu %s", k->plik_stanu);
-        return 2;
-    }
     if (odb_inicjuj(&o, k, blad, sizeof blad)) {
         dz(D_ERROR, "%s", blad);
-        close(blokada);
         return 2;
     }
     struct sigaction sa;
@@ -415,13 +456,21 @@ static int polecenie_uruchom(const konf_t *k, int raz) {
     for (size_t i = 0; i < k->n_terc; i++) snprintf(terc + strlen(terc), sizeof terc - strlen(terc), "%s%s", i ? "," : "", k->terc[i]);
     dz(D_INFO, "zdarzenie=START_USLUGI wersja=%s tryb=%s terc=%s okres=%ds wyjscie=%s serwer=%s", WERSJA_ODBIORNIKA,
        k->wykonanie ? "wykonanie" : "obserwacja", terc, k->okres_s, k->wyjscie_typ, k->serwer);
-    if (raz) odb_jeden_cykl(&o);
-    else odb_petla(&o, &zatrzymaj);
+    if (raz) {
+        odb_jeden_cykl(&o);
+        /* Jedno pobranie może zarezerwować więcej niż jedną komendę. Dokończ
+           tylko decyzje z tej koperty, dopóki jej termin pozwala na wyjście. */
+        while (!zatrzymaj && !o.blad_stanu && (o.odroczona || o.partia)) {
+            struct timespec przerwa = {0, 100000000};
+            nanosleep(&przerwa, NULL);
+            odb_odbierz_wyniki(&o);
+            odb_wznow_odroczone(&o);
+        }
+    } else odb_petla(&o, &zatrzymaj);
     if (o.tor_zajety(&o))
         dz(D_WARNING, "zdarzenie=CYKL_KONTYNUOWANY - rozpoczęty sygnał dokończy nadzorca cyklu (FUN-06)");
     dz(D_INFO, "zdarzenie=STOP_USLUGI");
     odb_zwolnij(&o);
-    close(blokada);
     return 0;
 }
 
@@ -491,6 +540,18 @@ int main(int argc, char **argv) {
         dz(D_ERROR, "%s", blad);
         return 2;
     }
+    int blokada = -1;
+    if (!strcmp(polecenie, "uruchom") || !strcmp(polecenie, "inicjalizuj")) {
+        char sciezka[K_SCIEZKA + 8];
+        snprintf(sciezka, sizeof sciezka, "%s.lock", k.plik_stanu);
+        blokada = open(sciezka, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (blokada < 0 || flock(blokada, LOCK_EX | LOCK_NB) != 0) {
+            fprintf(stderr, "Nie można zablokować stanu %s: %s\n", k.plik_stanu, strerror(errno));
+            if (blokada >= 0) close(blokada);
+            konf_zwolnij(&k);
+            return 2;
+        }
+    }
     int kod = 2;
     if (strcmp(polecenie, "sprawdz") == 0) kod = polecenie_sprawdz(&k);
     else if (strcmp(polecenie, "pakiet") == 0) kod = polecenie_pakiet(&k);
@@ -500,6 +561,7 @@ int main(int argc, char **argv) {
         if (!potwierdzam) fprintf(stderr, "Odtworzenie może uruchomić syrenę. Dodaj --potwierdzam (i --bez-ptt dla odsłuchu bez emisji).\n");
         else kod = polecenie_odtworz(&k, argumenty[0], bez_ptt);
     } else uzycie();
+    if (blokada >= 0) close(blokada);
     konf_zwolnij(&k);
     return kod;
 }

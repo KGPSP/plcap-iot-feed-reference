@@ -14,6 +14,7 @@
 typedef struct {
     const void **el;
     size_t n, poj;
+    int blad;
 } lista_t;
 
 typedef struct {
@@ -27,9 +28,12 @@ typedef struct {
     lista_t pominiete_id;            /* const char* */
     lista_t pominiete_powod;         /* char* (własne kopie) */
     int64_t zachowaj_do_us;
+    int ostrzezenie_pojemnosci;
 } ocena_t;
 
 int ocen_feed(const j_wartosc *feed, const j_wartosc *stan, const konf_t *konf, int64_t teraz_us, ocena_t *o);
+int ocena_lokalna(const j_wartosc *komenda, const konf_t *konf);
+int64_t ocena_retencja(const j_wartosc *komenda, const konf_t *konf, int64_t domyslna);
 void ocena_zwolnij(ocena_t *o);
 int lista_dodaj(lista_t *l, const void *e);
 /* Funkcja alarmowa dla pary typu i kodu (FUN-04); NULL = nieznana. */

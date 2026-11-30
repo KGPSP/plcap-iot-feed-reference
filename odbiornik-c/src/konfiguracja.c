@@ -74,18 +74,22 @@ static int liczba(const j_wartosc *o, const char *nazwa, int domyslna, int od, i
     return 0;
 }
 
-static int lista(const j_wartosc *o, const char *nazwa, char (*wyj)[32], size_t maks, size_t *n, char *blad,
-                 size_t dlb) {
-    const j_wartosc *w = j_pole(o, nazwa);
-    if (!w || w->typ != J_TABLICA || w->n_el == 0 || w->n_el > maks)
-        return blad_f(blad, dlb, "%s: wymagana niepusta lista tekstów (najwyżej %zu)", nazwa, maks);
-    for (size_t i = 0; i < w->n_el; i++) {
-        const char *t = j_tekst(w->el[i]);
-        if (!t || !t[0] || strlen(t) >= 32) return blad_f(blad, dlb, "%s: niepoprawny element", nazwa);
-        strcpy(wyj[i], t);
-    }
-    *n = w->n_el;
+/* Historyczne listy wersji wolno zachować wyłącznie jako jednoelementowe potwierdzenie profilu. */
+static int zgodna_wersja(const j_wartosc *d, const char *pole, const char *wersja, char *blad, size_t dlb) {
+    const j_wartosc *lista = j_pole(d, pole);
+    if (!lista) return 0;
+    const char *jedyna = lista->typ == J_TABLICA && lista->n_el == 1 ? j_tekst(lista->el[0]) : NULL;
+    if (!jedyna || strcmp(jedyna, wersja) != 0)
+        return blad_f(blad, dlb, "%s: wymagana jedna przypięta wersja %s", pole, wersja);
     return 0;
+}
+
+void konf_strumien(const konf_t *k, char *wyj, size_t dl) {
+    snprintf(wyj, dl, "%s|%s|%s", k->srodowisko, k->wersje_profilu[0], k->wersje_slownika[0]);
+}
+
+int konf_v02(const konf_t *k) {
+    return strcmp(k->wersje_profilu[0], "0.2") == 0;
 }
 
 static int argv_z(const j_wartosc *w, const char *nazwa, k_argv_t *a, char *blad, size_t dlb) {
@@ -231,7 +235,7 @@ static int wczytaj_audio(const j_wartosc *w, const char *katalog, k_audio_t *a, 
 int konf_wczytaj(const char *sciezka, konf_t *k, char *blad, size_t dlb) {
     /* Instalator ustala TERC, wersje, klucze oraz wyjście dla konkretnego punktu.
        Pochodzenie tych danych opisuje ../../ZRODLA.md. */
-    static const char *const znane[] = {"serwer", "srodowisko", "wersje_profilu", "wersje_slownika",
+    static const char *const znane[] = {"serwer", "srodowisko", "profil_iot", "wersje_profilu", "wersje_slownika",
                                         "klasa_urzadzenia", "terc", "klucze", "plik_stanu", "tryb", "okres_s",
                                         "timeout_s", "max_rozjazd_zegara_s", "wyjscie", "dopusc_http_lokalny", NULL};
     /* realpath wymaga bufora PATH_MAX. Pola konfiguracji mają własne limity. */
@@ -258,9 +262,21 @@ int konf_wczytaj(const char *sciezka, konf_t *k, char *blad, size_t dlb) {
         konf_sprawdz_serwer(tmp, k->dopusc_http_lokalny, k->serwer, sizeof k->serwer, blad, dlb) ||
         tekst(d, "srodowisko", k->srodowisko, sizeof k->srodowisko, NULL, blad, dlb) ||
         tekst(d, "klasa_urzadzenia", k->klasa, sizeof k->klasa, NULL, blad, dlb) ||
-        lista(d, "wersje_profilu", k->wersje_profilu, K_MAKS_WERSJI, &k->n_wp, blad, dlb) ||
-        lista(d, "wersje_slownika", k->wersje_slownika, K_MAKS_WERSJI, &k->n_ws, blad, dlb))
+        tekst(d, "profil_iot", k->wersje_profilu[0], sizeof k->wersje_profilu[0], "0.1", blad, dlb))
         goto koniec;
+    if (strcmp(k->wersje_profilu[0], "0.1") != 0 && !konf_v02(k)) {
+        blad_f(blad, dlb, "profil_iot: obsługiwane wersje 0.1 i 0.2");
+        goto koniec;
+    }
+    if ((strcmp(k->srodowisko, "demo") && strcmp(k->srodowisko, "production")) ||
+        strcmp(k->klasa, "SIREN_CONTROLLER")) {
+        blad_f(blad, dlb, "wymagane środowisko demo/production oraz klasa SIREN_CONTROLLER");
+        goto koniec;
+    }
+    strcpy(k->wersje_slownika[0], konf_v02(k) ? "2026.2" : "2026.1");
+    k->n_wp = k->n_ws = 1;
+    if (zgodna_wersja(d, "wersje_profilu", k->wersje_profilu[0], blad, dlb) ||
+        zgodna_wersja(d, "wersje_slownika", k->wersje_slownika[0], blad, dlb)) goto koniec;
 
     const j_wartosc *terc = j_pole(d, "terc");
     if (!terc || terc->typ != J_TABLICA || terc->n_el == 0 || terc->n_el > K_MAKS_TERC) {

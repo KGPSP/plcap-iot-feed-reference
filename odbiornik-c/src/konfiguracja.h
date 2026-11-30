@@ -62,6 +62,8 @@ typedef struct {
     int dopusc_http_lokalny;
 } konf_t;
 
+void konf_strumien(const konf_t *k, char *wyj, size_t dl);
+int konf_v02(const konf_t *k);
 int konf_wczytaj(const char *sciezka, konf_t *k, char *blad, size_t dl_bledu);
 void konf_zwolnij(konf_t *k);
 /* Klucze ważne w chwili `teraz_us`. */

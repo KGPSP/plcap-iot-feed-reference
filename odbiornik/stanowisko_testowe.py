@@ -42,11 +42,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from odbiornik_iot_feed import PROFIL, ZAKRES_PODPISU, iso, kanoniczny_json, odcisk_klucza  # noqa: E402
 
 KUBELEK_S = 5
-# Odbiornik przyjmuje rosnącą sekwencję. Test po zmianie listy poleceń musi poczekać
-# na kolejne okno, jeśli nowa lista została podpisana z tą samą sekwencją.
 WAZNOSC_FEEDU_S = 60
 OKNO_STARTU_S = 180
-SCENARIUSZE = ("pusty", "start", "anulowanie", "obcy-teren", "simc", "cwiczenie", "powiat-dla-gminy")
+SCENARIUSZE = ("pusty", "start", "anulowanie", "odwolanie", "obcy-teren", "simc", "cwiczenie", "powiat-dla-gminy")
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +58,8 @@ def zbuduj_komende(cid: str, *, nie_wczesniej: datetime, nie_pozniej: datetime, 
                    zastepuje: Iterable[str] = (), sekwencja: int = 0,
                    opis_obszaru: str = "obszar testowy") -> dict:
     if sygnal is None:
-        sygnal = "SIREN_ALARM_MODULATED_3M" if typ == "START" else "SIREN_CANCEL_PENDING"
+        sygnal = {"START": "SIREN_ALARM_MODULATED_3M", "CANCEL_PENDING": "SIREN_CANCEL_PENDING",
+                  "ALL_CLEAR": "SIREN_ALL_CLEAR_CONTINUOUS_3M"}.get(typ, "")
     identyfikator = cid.replace("iot-start-", "").replace("iot-cancel-", "")
     return {
         "iotCommandId": cid,
@@ -114,7 +113,7 @@ def zbuduj_feed(*, teraz: datetime, komendy: Iterable[dict] = (), srodowisko: st
                 "expiresAt": iso(wygenerowano + timedelta(hours=1)),
                 "commandIds": [k["iotCommandId"]],
             }
-            for k in komendy
+            for k in komendy if k["commandType"] != "ALL_CLEAR"
         ],
     }
 
@@ -158,6 +157,14 @@ class Scenariusz:
         cid = f"iot-start-PL-CAP-LAB-{self.znacznik}-{self.nazwa.upper()}"
         if self.nazwa == "pusty" or teraz < self.publikacja:
             return []
+        if self.nazwa == "odwolanie":
+            koniec = self.publikacja + timedelta(seconds=300)
+            if teraz > koniec:
+                return []
+            decyzja = zbuduj_komende(cid.replace("iot-start-", "iot-allclear-"), typ="ALL_CLEAR",
+                                     nie_wczesniej=self.publikacja, nie_pozniej=koniec, terc=self.terc)
+            decyzja["announcedCommandId"] = cid
+            return [decyzja]
         if self.nazwa == "anulowanie":
             # START z oknem 60 s po publikacji (oczekuje), a po anuluj_po_s CANCEL_PENDING.
             poczatek = self.publikacja + timedelta(seconds=60)
@@ -199,21 +206,32 @@ class StanowiskoTestowe:
         self.blokada = threading.Lock()
         self.zadania: List[str] = []
 
-    def feed(self, teraz: datetime) -> bytes:
-        return json.dumps(podpisz(zbuduj_feed(teraz=teraz, komendy=self.scenariusz.komendy(teraz)),
-                                  self.klucz, self.kid), ensure_ascii=False).encode("utf-8")
+    def feed(self, teraz: datetime, profil: str = "0.1") -> bytes:
+        # W jednej sekwencji producent wydaje identyczne bajty. W pierwszym
+        # przedziale scenariusz istnieje dopiero od chwili uruchomienia serwera.
+        chwila = max(kubelek(teraz), self.scenariusz.t0)
+        komendy = self.scenariusz.komendy(chwila)
+        if profil == "0.1":
+            komendy = [k for k in komendy if k["commandType"] != "ALL_CLEAR"]
+        feed = zbuduj_feed(teraz=teraz, komendy=komendy, wersja_profilu=profil,
+                           wersja_slownika="2026.2" if profil == "0.2" else "2026.1")
+        return json.dumps(podpisz(feed, self.klucz, self.kid), ensure_ascii=False).encode("utf-8")
 
     def zasob(self, sciezka: str, teraz: datetime) -> Optional[bytes]:
-        if sciezka == "/api/v1/iot/feed":
-            return self.feed(teraz)
-        if sciezka == "/api/v1/iot/profile":
-            return json.dumps({"profile": PROFIL, "profileVersion": "0.1", "direction": "one-way",
-                               "readOnly": True, "deviceClasses": ["SIREN_CONTROLLER"],
-                               "signalCodes": ["SIREN_ALARM_MODULATED_3M", "SIREN_CANCEL_PENDING"],
-                               "executionProof": "not-provided-by-feed"}).encode()
-        if sciezka == "/api/v1/iot/dictionaries":
-            return json.dumps({"dictionaryVersion": "2026.1", "deviceClasses": ["SIREN_CONTROLLER"],
-                               "signalCodes": ["SIREN_ALARM_MODULATED_3M", "SIREN_CANCEL_PENDING"]}).encode()
+        for profil, baza, slownik in (("0.1", "/api/v1/iot", "2026.1"),
+                                     ("0.2", "/api/v1/iot/0.2", "2026.2")):
+            sygnaly = ["SIREN_ALARM_MODULATED_3M", "SIREN_CANCEL_PENDING"]
+            if profil == "0.2":
+                sygnaly.append("SIREN_ALL_CLEAR_CONTINUOUS_3M")
+            if sciezka == baza + "/feed":
+                return self.feed(teraz, profil)
+            if sciezka == baza + "/profile":
+                return json.dumps({"profile": PROFIL, "profileVersion": profil, "direction": "one-way",
+                                   "readOnly": True, "deviceClasses": ["SIREN_CONTROLLER"],
+                                   "signalCodes": sygnaly, "executionProof": "not-provided-by-feed"}).encode()
+            if sciezka == baza + "/dictionaries":
+                return json.dumps({"dictionaryVersion": slownik, "deviceClasses": ["SIREN_CONTROLLER"],
+                                   "signalCodes": sygnaly}).encode()
         if sciezka == "/api/v1/iot/public-key":
             pem = pem_publiczny(self.klucz)
             return json.dumps({"environment": "demo", "alg": "Ed25519", "previous": [], "current": {
@@ -244,7 +262,7 @@ class StanowiskoTestowe:
                     stanowisko.zadania.append(self.path)
                     if stanowisko.kod_bledu and stanowisko.pozostale_bledy > 0:
                         stanowisko.pozostale_bledy -= 1
-                        naglowki = {"Retry-After": "2"} if stanowisko.kod_bledu == 429 else {}
+                        naglowki = {"Retry-After": "2"} if stanowisko.kod_bledu in (429, 503) else {}
                         problem = json.dumps({"status": stanowisko.kod_bledu}).encode()
                         return self._wyslij(stanowisko.kod_bledu, problem, naglowki, "application/problem+json")
                 if "application/json" not in self.headers.get("Accept", ""):
@@ -276,15 +294,14 @@ def klucz_laboratoryjny(katalog: Path) -> Ed25519PrivateKey:
 
 
 def zapisz_konfiguracje_odbiornika(katalog: Path, klucz: Ed25519PrivateKey, kid: str, port: int,
-                                   terc: str, tryb: str) -> Path:
+                                   terc: str, tryb: str, profil: str = "0.1") -> Path:
     (katalog / "klucz-lab.pem").write_text(pem_publiczny(klucz), encoding="ascii")
     konfiguracja = {
         "_uwaga": "WYŁĄCZNIE stanowisko testowe. Klucz i środowisko 'demo' nie trafiają do produkcji.",
         "serwer": f"http://127.0.0.1:{port}",
         "dopusc_http_lokalny": True,
         "srodowisko": "demo",
-        "wersje_profilu": ["0.1"],
-        "wersje_slownika": ["2026.1"],
+        "profil_iot": profil,
         "klasa_urzadzenia": "SIREN_CONTROLLER",
         "terc": [terc],
         "klucze": [{"kid": kid, "plik_pem": "klucz-lab.pem", "odcisk_sha256": odcisk_klucza(klucz.public_key())}],
@@ -319,7 +336,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                                           args.anuluj_po_s), args.kod_bledu, args.liczba_bledow)
     serwer = stanowisko.serwer(port=args.port)
     plik = zapisz_konfiguracje_odbiornika(args.katalog, klucz, kid, serwer.server_address[1], args.terc,
-                                          args.tryb_odbiornika)
+                                          args.tryb_odbiornika, "0.2" if args.scenariusz == "odwolanie" else "0.1")
     print(f"Stanowisko testowe: http://127.0.0.1:{serwer.server_address[1]}  scenariusz={args.scenariusz}  "
           f"TERC={args.terc}  kid={kid}", flush=True)
     print(f"Konfiguracja odbiornika: {plik}", flush=True)

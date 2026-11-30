@@ -26,11 +26,12 @@ flowchart LR
 | Kod i podłączenie lokalnych poleceń `start` i `stop` | [Odbiornik w Pythonie](odbiornik/README.md) |
 | Kod C11, lokalny WAV, ALSA i PTT | [Odbiornik w C](odbiornik-c/README.md) |
 | Próby, wyniki i znane usterki | [Weryfikacja](WERYFIKACJA.md) |
+| Odbiór jednego egzemplarza na wydzielonym stanowisku | [Protokół pomiaru LINE OUT, PTT i ogranicznika](PROTOKOL-ODBIORU-SPRZETOWEGO.md) |
 | Zrzuty z pracy odbiorników i testu E2E | [Zrzuty z uruchomienia](WERYFIKACJA.md#zrzuty-z-uruchomienia) |
 
-Publiczny profil umożliwia odbiór polecenia alarmu i anulowanie oczekującego startu. Dźwięk odwołania wymaga osobnej funkcji lokalnej. Dziennik punktu zapisuje wynik obsługi komendy.
+Domyślny profil `0.1/2026.1` obsługuje alarm modulowany i ciche anulowanie oczekującego startu. Oba odbiorniki obsługują również profil `0.2/2026.2`. W tym strumieniu osobne podpisane polecenie `ALL_CLEAR` uruchamia lokalną funkcję `ODWOLANIE` na 180 s. Punkt może otrzymać odwołanie także wtedy, gdy pierwotny alarm ogłoszono innym kanałem.
 
-Próbę rozpocznij od stanowiska `demo`, w obserwacji i z symulacją wyjścia. Przed pracą na urządzeniu usuń usterki z [listy weryfikacyjnej](WERYFIKACJA.md#co-wymaga-poprawy-przed-wdrożeniem) i wykonaj odbiór konkretnego toru z właścicielem instalacji.
+Konfigurację strumienia i scenariusz odwołania opisuje [przewodnik integracji](INTEGRACJA.md#wybór-profilu-i-próba-odwołania). Polecenie `make -C odbiornik-c e2e-180` sprawdza oba sygnały w obu odbiornikach. Używa lokalnego HTTP, plików testowych i atrapy wyjścia. Wyniki pomiarów i zakres odbioru na sprzęcie podaje [weryfikacja](WERYFIKACJA.md).
 
 ## Testy w repozytorium
 

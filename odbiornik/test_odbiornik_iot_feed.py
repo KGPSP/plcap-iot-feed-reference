@@ -325,7 +325,9 @@ class TestOcenaFeedu(unittest.TestCase):
         self.assertEqual(self.ocen(lab.podpisz(feed, self.srod.klucz, self.srod.kid)).powod, "inny_profil:INNY")
         feed = self.srod.feed(T0)
         del feed["eventWindow"]
-        self.assertEqual(self.ocen(feed).powod, "brak_pol:eventWindow")
+        self.assertEqual(self.ocen(feed).powod, "podpis_niepoprawny")
+        feed.pop("signature")
+        self.assertEqual(self.ocen(lab.podpisz(feed, self.srod.klucz, self.srod.kid)).powod, "brak_pol:eventWindow")
 
     def test_waznosc_feedu_iot_conf_020(self):
         feed = self.srod.feed(T0)
@@ -790,6 +792,345 @@ class TestStanowiskoTestowe(unittest.TestCase):
             odb.jeden_cykl()
         self.assertTrue(any("HTTP_429" in w for w in dziennik.output))
         self.assertGreater(o.wczytaj_stan(konf.plik_stanu).ostatnia_sekwencja, 0)
+
+
+class TestProfil02(unittest.TestCase):
+    def setUp(self):
+        self.srod = Srodowisko(profil_iot="0.2", wersje_profilu=["0.2"], wersje_slownika=["2026.2"])
+        self.addCleanup(self.srod.zamknij)
+        self.konf = self.srod.konf
+        self.zegar = Zegar(T0)
+        self.wyj = WyjscieTestowe()
+        self.odp = self.srod.odpowiedz(status=503)
+        self.transport = Transport(lambda naglowki: self.odp)
+        o.zapisz_stan(o.Stan(strumien=self.konf.strumien), self.konf.plik_stanu)
+        self.odb = self.odbiornik()
+
+    def odbiornik(self):
+        return o.Odbiornik(self.konf, teraz=self.zegar, transport=self.transport,
+                          timer_factory=TimerReczny, wyjscie=self.wyj)
+
+    def odwolanie(self, cid="odwolanie", **kwargs):
+        return komenda(cid, typ="ALL_CLEAR", sygnal=o.SYGNAL_ODWOLANIA, okno_s=300, **kwargs)
+
+    def publikuj(self, lista, seq, **kwargs):
+        feed = self.srod.feed(self.zegar(), lista, wersja_profilu="0.2", wersja_slownika="2026.2",
+                              sekwencja=seq, **kwargs)
+        self.odp = self.srod.odpowiedz(feed, etag=f'"{seq}"')
+        self.odb.jeden_cykl()
+        return feed
+
+    def test_sciezki_i_wspolny_klucz(self):
+        self.assertTrue(self.konf.adres(o.SCIEZKA_FEED).endswith("/iot/0.2/feed"))
+        self.assertTrue(self.konf.adres(o.SCIEZKA_PROFIL).endswith("/iot/0.2/profile"))
+        self.assertTrue(self.konf.adres(o.SCIEZKA_SLOWNIKI).endswith("/iot/0.2/dictionaries"))
+        self.assertTrue(self.konf.adres(o.SCIEZKA_KLUCZ).endswith("/iot/public-key"))
+
+    def test_wektor_producenta(self):
+        feed = json.loads((DANE / "iot-feed-0.2-all-clear.ed25519-demo.signed.json").read_bytes())
+        self.konf.terc = ["1408011"]
+        pub = o.wczytaj_klucz_pem((DANE / "iot-feed-ed25519-demo.public.pem").read_bytes())
+        self.konf.klucze = [o.ZaufanyKlucz(feed["signature"]["kid"], pub, o.odcisk_klucza(pub))]
+        self.zegar.chwila = o.czas_iso(feed["generatedAt"])
+        self.odp = self.srod.odpowiedz(feed)
+        self.odb.jeden_cykl()
+        self.assertEqual(self.wyj.starty, [(feed["activeCommands"][0]["iotCommandId"], o.SYGNAL_ODWOLANIA)])
+        self.assertEqual(TimerReczny.utworzone[-1].interwal, 180)
+        self.assertEqual(self.srod.stan().strumien, "demo|0.2|2026.2")
+
+    def test_blad_integralnosci_odrzuca_cala_kope(self):
+        odwolanie = self.odwolanie()
+        for zmiana in ({"iotCommandId": ""}, {"actionNotAfter": "blad"},
+                       {"actionNotAfter": o.iso(T0 - timedelta(seconds=1))},
+                       {"actionNotAfter": o.iso(T0 + timedelta(seconds=299))}):
+            with self.subTest(zmiana=zmiana):
+                obca = self.odwolanie("obca", terc="02")
+                obca.update(zmiana)
+                self.publikuj([odwolanie, obca], 42)
+                self.assertEqual(self.wyj.starty, [])
+                self.assertEqual(self.srod.stan().ostatnia_sekwencja, 0)
+        self.publikuj([odwolanie], 42)
+        self.assertEqual(len(self.wyj.starty), 1)
+
+    def test_nieadresowane_nie_zuzywaja_id(self):
+        puste = komenda("puste")
+        puste["area"]["geocodes"] = []
+        obce = komenda("obce", klasa="inna")
+        nieznane = komenda("nieznane", sygnal="nieznany")
+        self.publikuj([puste, obce, nieznane, self.odwolanie()], 12)
+        self.assertEqual(set(self.srod.stan().komendy), {"odwolanie"})
+        self.assertEqual(self.wyj.starty, [("odwolanie", o.SYGNAL_ODWOLANIA)])
+
+    def test_zajety_tor_304_i_restart_bez_powtornej_emisji(self):
+        self.publikuj([komenda("pierwsza")], 1)
+        przed = self.konf.plik_stanu.read_bytes()
+        self.publikuj([self.odwolanie()], 2, waznosc_s=240)
+        self.assertEqual(przed, self.konf.plik_stanu.read_bytes())
+        self.assertEqual(len(self.wyj.starty), 1)
+        TimerReczny.utworzone[-1].odpal()
+        self.zegar.przesun(180)
+        self.odp = self.srod.odpowiedz(status=304)
+        self.odb.jeden_cykl()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(self.transport.zadania[-1][1]["If-None-Match"], '"2"')
+        self.assertEqual(self.wyj.starty[-1], ("odwolanie", o.SYGNAL_ODWOLANIA))
+        self.assertEqual(self.srod.stan().ostatnia_sekwencja, 2)
+        self.odb = self.odbiornik()
+        self.odb.przygotuj()
+        self.publikuj([self.odwolanie()], 3)
+        self.assertEqual(len(self.wyj.starty), 2)
+
+    def test_po_zwolnieniu_toru_ponowna_ocena_okna(self):
+        self.publikuj([komenda("pierwsza")], 1)
+        self.publikuj([self.odwolanie()], 2, waznosc_s=400)
+        TimerReczny.utworzone[-1].odpal()
+        self.zegar.przesun(301)
+        self.odp = self.srod.odpowiedz(status=304)
+        with self.assertLogs("odbiornik", level="INFO") as logi:
+            self.odb.jeden_cykl()
+            self.odb.sprawdz_odroczenie()
+        self.assertTrue(any("po_oknie" in wpis for wpis in logi.output))
+        self.assertEqual(len(self.wyj.starty), 1)
+
+    def test_start_180_s_a_potem_odwolanie_wciagane_z_nowszych_kopii(self):
+        odwolanie = self.odwolanie()
+        self.publikuj([komenda("a"), odwolanie], 1)
+        for seq in range(2, 8):
+            self.zegar.przesun(30)
+            self.publikuj([odwolanie], seq)
+            self.odb.sprawdz_odroczenie()
+        TimerReczny.utworzone[-1].odpal()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(self.wyj.starty, [("a", "SIREN_ALARM_MODULATED_3M"), ("odwolanie", o.SYGNAL_ODWOLANIA)])
+
+    def test_zmieniona_komenda_nie_odswieza_zlecenia(self):
+        odwolanie = self.odwolanie()
+        self.publikuj([komenda("a"), odwolanie], 1)
+        self.zegar.przesun(40)
+        zmieniona = copy.deepcopy(odwolanie)
+        zmieniona["announcedCommandId"] = "inne-zdarzenie"
+        self.publikuj([zmieniona], 2)
+        self.zegar.przesun(21)
+        TimerReczny.utworzone[-1].odpal()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(len(self.wyj.starty), 1)
+
+    def test_anulowanie_przejetego_startu_przed_fizycznym_wyjsciem(self):
+        self.publikuj([komenda("a"), komenda("b")], 1)
+        self.publikuj([komenda("anuluj", typ=o.CANCEL_PENDING, zastepuje=["b"])], 2)
+        TimerReczny.utworzone[-1].odpal()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual([cid for cid, _ in self.wyj.starty], ["a"])
+        self.assertEqual(self.srod.stan().komendy["b"]["decyzja"], "anulowana")
+
+    def test_caly_stan_partii_trwaly_przed_pierwszym_adapterem(self):
+        odczyty = []
+        def przy_starcie(cid):
+            stan = self.srod.stan()
+            odczyty.append((cid, stan.ostatnia_sekwencja, stan.ostatni_etag,
+                            {k: v["decyzja"] for k, v in stan.komendy.items()}))
+        self.wyj.przy_starcie = przy_starcie
+        self.publikuj([self.odwolanie(), komenda("a")], 2)
+        self.assertEqual(odczyty[0][0:2], ("a", 2))
+        self.assertIsNotNone(odczyty[0][2])
+        self.assertEqual(odczyty[0][3], {"odwolanie": "w_trakcie", "a": "w_trakcie"})
+        self.odp = self.srod.odpowiedz(status=503, dodatkowe={"retry-after": "7300"})
+        self.assertEqual(self.odb.jeden_cykl(), 7300)
+        TimerReczny.utworzone[-1].odpal()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(len(self.wyj.starty), 1)
+        self.assertEqual(self.srod.stan().komendy["odwolanie"]["decyzja"], "kanal_niedostepny_przed_wyjsciem")
+
+    def test_304_i_zajety_tor_nie_zmieniaja_kursora(self):
+        self.wyj.tor_zajety = lambda: True
+        przed = self.konf.plik_stanu.read_bytes()
+        self.publikuj([], 1)
+        self.assertEqual(self.konf.plik_stanu.read_bytes(), przed)
+        self.wyj.tor_zajety = lambda: False
+        self.odp = self.srod.odpowiedz(status=304)
+        self.odb.jeden_cykl()
+        self.assertEqual(self.konf.plik_stanu.read_bytes(), przed)
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(self.srod.stan().ostatnia_sekwencja, 1)
+
+    def test_wersja_stanu_1_bez_historii_odmawia_rozruchu(self):
+        dane = o.Stan().do_json()
+        del dane["komendy"]
+        with self.assertRaises(o.BladStanu):
+            o.Stan.z_json(dane)
+
+    def test_kolejnosc_i_tombstone_po_retencji(self):
+        k = self.odwolanie()
+        self.publikuj([k, komenda("a")], 1, waznosc_s=500)
+        self.assertEqual(self.wyj.starty, [("a", "SIREN_ALARM_MODULATED_3M")])
+        TimerReczny.utworzone[-1].odpal()
+        self.odp = self.srod.odpowiedz(status=304)
+        self.odb.jeden_cykl()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(self.wyj.starty[-1], ("odwolanie", o.SYGNAL_ODWOLANIA))
+        self.assertEqual(o.czas_iso(self.srod.stan().komendy["odwolanie"]["zachowaj_do"]),
+                         T0 + timedelta(seconds=300 + 180, days=1))
+        TimerReczny.utworzone[-1].odpal()
+        self.zegar.przesun(86400 + 480)
+        self.publikuj([], 2)
+        self.assertEqual(self.srod.stan().tombstones, {"a", "odwolanie"})
+        self.odb = self.odbiornik()
+        self.publikuj([self.odwolanie(od=self.zegar())], 3)
+        self.assertEqual(len(self.wyj.starty), 2)
+
+    def test_zewnetrzny_tor_bez_zmiany_stanu(self):
+        self.wyj.tor_zajety = lambda: True
+        przed = self.konf.plik_stanu.read_bytes()
+        self.publikuj([self.odwolanie()], 1)
+        self.assertEqual(self.konf.plik_stanu.read_bytes(), przed)
+        self.assertFalse(self.wyj.starty)
+        self.wyj.tor_zajety = lambda: False
+        self.odp = self.srod.odpowiedz(status=304)
+        self.odb.jeden_cykl()
+        self.odb.sprawdz_odroczenie()
+        self.assertEqual(self.wyj.starty, [("odwolanie", o.SYGNAL_ODWOLANIA)])
+
+    def test_obcy_profil_pod_ta_sama_sciezka_bez_zmiany_stanu(self):
+        przed = self.konf.plik_stanu.read_bytes()
+        self.odp = self.srod.odpowiedz(self.srod.feed(T0, [komenda()]))
+        self.odb.jeden_cykl()
+        self.assertEqual(self.konf.plik_stanu.read_bytes(), przed)
+        self.assertFalse(self.wyj.starty)
+
+    def test_kancelowanie_wspolnej_kopii_poprzedza_alarm_i_odwolanie(self):
+        cancel = komenda("anuluj", typ=o.CANCEL_PENDING, zastepuje=["a"])
+        self.publikuj([self.odwolanie(), komenda("a"), cancel], 1)
+        self.assertEqual(self.wyj.starty, [("odwolanie", o.SYGNAL_ODWOLANIA)])
+        self.assertEqual(self.srod.stan().komendy["a"]["decyzja"], "anulowana")
+
+    def test_limity_id_bajtow_i_ostrzezenie(self):
+        from unittest.mock import patch
+        for parametr, limit in (("LIMIT_ID", 1), ("LIMIT_BAJTOW_ID", 7)):
+            przed = self.konf.plik_stanu.read_bytes()
+            with patch.object(o, parametr, limit), self.assertLogs("odbiornik", level="WARNING") as logi:
+                self.publikuj([komenda("a"), self.odwolanie("b")], 1)
+            self.assertTrue(any("capacity-exceeded" in w for w in logi.output))
+            self.assertEqual(self.konf.plik_stanu.read_bytes(), przed)
+        self.assertEqual(self.wyj.starty, [])
+        with patch.object(o, "LIMIT_ID", 5), self.assertLogs("odbiornik", level="WARNING") as logi:
+            self.assertTrue(o._jest_pojemnosc(self.srod.stan(), ["a", "b", "c", "d"]))
+        self.assertTrue(any("POJEMNOSC_HISTORII" in w for w in logi.output))
+
+    def test_nie_ma_cichej_zmiany_strumienia(self):
+        self.konf.srodowisko = "production"
+        with self.assertRaises(o.BladStanu):
+            self.odbiornik()
+
+
+class TestPoprawkiReferencji(PodstawaTestu):
+    def test_waznosc_po_transporcie_i_przed_wyjsciem(self):
+        zegar = Zegar(T0)
+        self.srod.inicjalizuj_pusty()
+        wyj = WyjscieTestowe()
+        feed = self.srod.feed(T0, [komenda()], waznosc_s=2)
+        def odbierz(_):
+            zegar.przesun(3)
+            return self.srod.odpowiedz(feed)
+        odb = self.odbiornik(zegar, Transport(odbierz), wyj)
+        odb.jeden_cykl()
+        self.assertEqual(self.srod.stan().ostatnia_sekwencja, 0)
+        self.assertFalse(wyj.starty)
+        zegar.chwila = T0
+        odb.transport = Transport(lambda n: self.srod.odpowiedz(feed))
+        zapisz = odb._zapisz
+        def wolny_zapis():
+            zapisz()
+            zegar.przesun(3)
+        odb._zapisz = wolny_zapis
+        odb.jeden_cykl()
+        self.assertFalse(wyj.starty)
+
+    def test_niezgodny_odcisk_nie_zapisuje_klucza(self):
+        dane = {"current": {"kid": "test-pem", "publicKeyPem": lab.pem_publiczny(self.srod.klucz),
+                            "fingerprintSha256": "0" * 64}}
+        folder = self.srod.katalog / "klucze"
+        transport = Transport(lambda _: self.srod.odpowiedz(dane))
+        with contextlib.redirect_stdout(io.StringIO()):
+            kod = o.polecenie_klucz("https://example.invalid", folder, transport=transport, teraz=Zegar(T0))
+        self.assertEqual(kod, 1)
+        self.assertFalse(folder.exists())
+
+    def test_odrzucenie_obcego_anulowania(self):
+        kom = komenda(od=T0 + timedelta(seconds=15))
+        stan = o.Stan(oczekujace={"iot-start-A": {"decyzja": "oczekuje"}})
+        for terc in ("02", ""):
+            anul = komenda("anuluj", typ=o.CANCEL_PENDING, terc=terc, zastepuje=["iot-start-A"])
+            ocena = o.ocen_feed(self.srod.feed(T0, [kom, anul]), stan, self.srod.konf, T0)
+            self.assertEqual((ocena.anulowane, ocena.przetworzone_anulowania), ([], []))
+
+    def test_cwiczebne_anulowanie_pozostawia_start_oczekujacy(self):
+        start = komenda(od=T0 + timedelta(seconds=15))
+        anul = komenda("anuluj", typ=o.CANCEL_PENDING, cap_status="Exercise", zastepuje=["iot-start-A"])
+        ocena = o.ocen_feed(self.srod.feed(T0, [start, anul]), o.Stan(), self.srod.konf, T0)
+        self.assertEqual(ocena.przetworzone_anulowania, [])
+        self.assertEqual([k["iotCommandId"] for k in ocena.oczekujace], [start["iotCommandId"]])
+
+    def test_wymuszenie_nie_traci_stanu_gdy_http_zawiedzie(self):
+        self.srod.inicjalizuj_pusty()
+        plik = self.srod.konf.plik_stanu
+        przed = plik.read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(o.polecenie_inicjalizuj(self.srod.konf, True,
+                             Transport(lambda _: self.srod.odpowiedz(status=503))), 1)
+        self.assertEqual(plik.read_bytes(), przed)
+        with o._zablokuj(plik), self.assertRaises(o.BladStanu):
+            o.polecenie_inicjalizuj(self.srod.konf, True)
+
+    def test_retry_after_i_blad_off_blokuja_kolejny_start(self):
+        self.assertEqual(o._retry_after("7200", T0), 7200)
+        class AwariaStop(WyjscieTestowe):
+            def stop(self, cid):
+                raise RuntimeError("lokalna atrapa OFF")
+        wyj = AwariaStop()
+        ctrl = o.SterownikSyreny(wyj, 180, TimerReczny)
+        ctrl.uruchom("a", "alarm")
+        TimerReczny.utworzone[-1].odpal()
+        with self.assertRaisesRegex(RuntimeError, "OFF"):
+            ctrl.uruchom("b", "alarm")
+        with self.assertRaisesRegex(RuntimeError, "OFF"):
+            ctrl.stan_bezpieczny()
+        self.assertEqual(len(wyj.starty), 1)
+
+    def test_rozlaczne_strumienie_i_konfiguracja_sprzetu(self):
+        oryginal = self.srod.dane.copy()
+        for pola in ({"profil_iot": "0.3"}, {"klasa_urzadzenia": "inne"}, {"srodowisko": "inne"},
+                     {"wersje_profilu": ["0.1", "0.2"]}, {"profil_iot": "0.2", "wersje_slownika": ["2026.1"]},
+                     {"profil_iot": "0.2", "wersje_profilu": ["0.2"], "wersje_slownika": ["2026.2"],
+                      "wyjscie": {"typ": "polecenie", "start": ["start"], "stop": ["stop"]}}):
+            with self.subTest(pola=pola):
+                self.srod.dane = dict(oryginal, **pola)
+                self.srod.zapisz_konfiguracje()
+                with self.assertRaises(o.BladKonfiguracji):
+                    o.wczytaj_konfiguracje(self.srod.plik)
+        self.srod.dane = dict(oryginal, profil_iot="0.2")
+        del self.srod.dane["wersje_profilu"], self.srod.dane["wersje_slownika"]
+        self.srod.zapisz_konfiguracje()
+        self.assertEqual(o.wczytaj_konfiguracje(self.srod.plik).strumien, "demo|0.2|2026.2")
+
+    def test_blokada_po_bledzie_start_i_stop(self):
+        class PodwojnaAwaria(WyjscieTestowe):
+            def stop(self, cid):
+                raise RuntimeError("usterka STOP")
+        wyj = PodwojnaAwaria(blad_startu=RuntimeError("usterka START"))
+        ctrl = o.SterownikSyreny(wyj, 180, TimerReczny)
+        with self.assertRaisesRegex(RuntimeError, "START"):
+            ctrl.uruchom("a", "alarm")
+        with self.assertRaisesRegex(RuntimeError, "OFF"):
+            ctrl.uruchom("b", "alarm")
+        self.assertTrue(ctrl.tor_zajety())
+
+    def test_adapter_odwolania_ma_odrebne_wywolanie(self):
+        adapter = o.WyjsciePolecenie(["alarm"], ["cisza"], 10, ["odwolanie"])
+        log = []
+        adapter._wykonaj = lambda argv, cid, sygnal: log.append(argv)
+        adapter.start("c", o.SYGNAL_ODWOLANIA)
+        adapter.start("a", "SIREN_ALARM_MODULATED_3M")
+        self.assertEqual(log, [["odwolanie"], ["alarm"]])
 
 
 @unittest.skipUnless(os.environ.get("ODBIORNIK_TEST_ZYWY") == "1", "ustaw ODBIORNIK_TEST_ZYWY=1 (sieć)")

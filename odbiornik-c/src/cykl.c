@@ -190,10 +190,63 @@ static int otworz_blokade(const char *katalog) {
 
 int cykl_tor_zajety(const char *katalog) {
     int fd = otworz_blokade(katalog);
-    if (fd < 0) return 0;
+    if (fd < 0) return 1;
     int zajety = flock(fd, LOCK_EX | LOCK_NB) != 0;
     close(fd); /* zamknięcie zwalnia blokadę, jeśli ją uzyskaliśmy */
     return zajety;
+}
+
+#define MARKER_PTT "ptt-niepotwierdzone"
+
+int cykl_ptt_niepotwierdzone(const char *katalog) {
+    char sciezka[K_SCIEZKA + sizeof MARKER_PTT + 1];
+    struct stat st;
+    snprintf(sciezka, sizeof sciezka, "%s/%s", katalog, MARKER_PTT);
+    return lstat(sciezka, &st) == 0 || errno != ENOENT;
+}
+
+/* Wywoływane pod tor.lock. Utrwal katalog przed ON, także na wypadek zaniku zasilania. */
+static int marker_ptt(const char *katalog, int ustawic, char *blad, size_t dl) {
+    int dir = open(katalog, O_DIRECTORY | O_RDONLY);
+    int wynik = dir < 0 ? -1 : 0;
+    if (!wynik && ustawic) {
+        int f = openat(dir, MARKER_PTT, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
+        if (f < 0) wynik = -1;
+        else {
+            wynik = fsync(f);
+            if (close(f)) wynik = -1;
+        }
+    } else if (!wynik && unlinkat(dir, MARKER_PTT, 0) && errno != ENOENT) wynik = -1;
+    if (!wynik) wynik = fsync(dir);
+    if (wynik) snprintf(blad, dl, "marker PTT: %s", strerror(errno));
+    if (dir >= 0) close(dir);
+    return wynik;
+}
+
+int cykl_potwierdz_off(const konf_t *k, char *blad, size_t dl) {
+    if (strcmp(k->audio.ptt_typ, "polecenie") != 0 || !k->audio.ptt_wylacz.argv[0]) {
+        snprintf(blad, dl, "brak skonfigurowanego adaptera potwierdzającego OFF");
+        return -1;
+    }
+    int fd = otworz_blokade(k->katalog_roboczy);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) {
+        int zajety = fd >= 0 && errno == EWOULDBLOCK;
+        snprintf(blad, dl, "blokada toru: %s", strerror(errno));
+        if (fd >= 0) close(fd);
+        return zajety ? 1 : -1;
+    }
+    int wynik = marker_ptt(k->katalog_roboczy, 1, blad, dl);
+    /* Także przy awarii zapisu markera próbujemy osiągnąć bezpieczny stan fizyczny. */
+    if (proces_uruchom(k->audio.ptt_wylacz.argv, "-", "", k->audio.ptt_timeout_s, blad, dl)) wynik = -1;
+    else if (!wynik) wynik = marker_ptt(k->katalog_roboczy, 0, blad, dl);
+    close(fd);
+    return wynik;
+}
+
+static int w_oknie(const cykl_zlecenie *z) {
+    int64_t teraz = czas_systemowy_us();
+    return (!z->nie_wczesniej_us || teraz >= z->nie_wczesniej_us) &&
+           (!z->nie_pozniej_us || teraz <= z->nie_pozniej_us);
 }
 
 static void czas_txt(int64_t us, char wyj[32]) {
@@ -201,13 +254,14 @@ static void czas_txt(int64_t us, char wyj[32]) {
     else strcpy(wyj, "-");
 }
 
-int cykl_wykonaj(const cykl_zlecenie *z, cykl_wynik *w) {
+static int wykonaj_z_blokada(const cykl_zlecenie *z, cykl_wynik *w, int blokada) {
     const k_audio_t *a = &z->konf->audio;
     pakiet_t pakiet;
     pakiet_plik pp = {0};
     int16_t *ramki = NULL;
     size_t n = 0;
-    int blokada = -1, do_odtw[2] = {-1, -1}, od_odtw[2] = {-1, -1}, ptt_wl = 0;
+    int do_odtw[2] = {-1, -1}, od_odtw[2] = {-1, -1}, ptt_wl = 0;
+    int64_t limit_ptt = 0;
     pid_t odtw = -1;
     char blad[256], linia[256];
     czytnik_t cz = {0};
@@ -223,12 +277,16 @@ int cykl_wykonaj(const cykl_zlecenie *z, cykl_wynik *w) {
     sigaction(SIGPIPE, &sa, &stary_pipe);
 
     /* 1. Jeden cykl na tor (FUN-07: aktywny tor blokuje nowe starty). */
-    blokada = otworz_blokade(z->konf->katalog_roboczy);
-    if (blokada < 0 || flock(blokada, LOCK_EX | LOCK_NB) != 0) {
+    if (blokada < 0) {
         ustaw(w, "tor_zajety", "inny cykl jest aktywny albo brak dostępu do blokady toru");
         goto koniec;
     }
     if (ftruncate(blokada, 0) == 0) dprintf(blokada, "%ld %s\n", (long)getpid(), z->komenda);
+
+    if (cykl_ptt_niepotwierdzone(z->konf->katalog_roboczy)) {
+        ustaw(w, "blad_zwolnienia_ptt", "poprzedni stan PTT wymaga potwierdzenia OFF");
+        goto koniec;
+    }
 
     /* 2. Zasób audio sprawdzony przed użyciem (AUDIO-04), bez zastępowania (AUDIO-05). */
     if (pakiet_wczytaj(a->pakiet, &pakiet, blad, sizeof blad)) {
@@ -274,16 +332,24 @@ int cykl_wykonaj(const cykl_zlecenie *z, cykl_wynik *w) {
         goto koniec;
     }
 
-    /* 4. PTT ON, Tpre. Budżet PTT wyznacza termin odtwarzacza. Program adaptera
-       ma osobny timeout. Próby błędnego ON i wolnego OFF opisuje ../../WERYFIKACJA.md. */
-    int64_t ptt_on_mono = czas_monotoniczny_us();
-    int64_t limit_ptt = ptt_on_mono + (int64_t)(a->tpre_ms + a->tpost_ms) * 1000 + czas_us + tol_us;
+    /* Przed próbą ON utrwalamy stan niepewny, nawet gdy adapter zwróci błąd po załączeniu. */
     if (uzywa_ptt(z)) {
+        if (marker_ptt(z->konf->katalog_roboczy, 1, blad, sizeof blad)) {
+            ustaw(w, "blad_przed_startem", "%s", blad);
+            goto koniec;
+        }
+        if (!w_oknie(z) || przerwij_cykl) {
+            ustaw(w, "wygasla_w_przygotowaniu", "start poza oknem lub przerwany przed PTT");
+            if (marker_ptt(z->konf->katalog_roboczy, 0, blad, sizeof blad))
+                ustaw(w, "blad_zwolnienia_ptt", "%s", blad);
+            goto koniec;
+        }
+        limit_ptt = czas_monotoniczny_us() + (int64_t)(a->tpre_ms + a->tpost_ms) * 1000 + czas_us + tol_us;
+        ptt_wl = 1;
         if (ptt(z, 1, blad, sizeof blad)) {
             ustaw(w, "blad_przed_startem", "blad_ptt: %s", blad);
             goto koniec;
         }
-        ptt_wl = 1;
         w->ptt_on_us = czas_systemowy_us();
         dz(D_WARNING, "zdarzenie=PTT_ON komenda=%s", z->komenda);
         r = czytaj_linie(&cz, czas_monotoniczny_us() + a->tpre_ms * 1000LL, linia, sizeof linia);
@@ -294,7 +360,7 @@ int cykl_wykonaj(const cykl_zlecenie *z, cykl_wynik *w) {
     }
 
     /* 5. Ważność komendy musi pozwalać na rzeczywisty start audio (AUDIO-08). */
-    if (z->nie_pozniej_us && czas_systemowy_us() > z->nie_pozniej_us) {
+    if (!w_oknie(z) || przerwij_cykl) {
         ustaw(w, "wygasla_w_przygotowaniu", "komenda wygasła przed AUDIO START");
         goto koniec;
     }
@@ -362,6 +428,11 @@ koniec:
             snprintf(w->wynik, sizeof w->wynik, "blad_zwolnienia_ptt");
         } else {
             w->ptt_off_us = czas_systemowy_us();
+            int po_limicie = czas_monotoniczny_us() > limit_ptt;
+            if (marker_ptt(z->konf->katalog_roboczy, 0, blad, sizeof blad))
+                ustaw(w, "blad_zwolnienia_ptt", "%s", blad);
+            else if (po_limicie && strcmp(w->wynik, "wykonany_w_calosci") == 0)
+                ustaw(w, "przekroczono_czas_ptt", "adapter potwierdził OFF po terminie");
             dz(D_WARNING, "zdarzenie=PTT_OFF komenda=%s", z->komenda);
         }
     }
@@ -390,16 +461,32 @@ koniec:
     return strcmp(w->wynik, "wykonany_w_calosci") == 0 ? 0 : -1;
 }
 
-void cykl_nazwa_wyniku(const char *katalog, const char *komenda, char *wyj, size_t dl) {
-    char nazwa[128];
-    size_t i = 0;
-    for (; komenda[i] && i < sizeof nazwa - 1; i++) {
-        char c = komenda[i];
-        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-        nazwa[i] = ok ? c : '_';
+/* Blokada trafia do nadzorcy razem z fork(). Kolejny odbiornik widzi ją od razu. */
+static int zarezerwuj_tor(const char *katalog) {
+    int fd = otworz_blokade(katalog);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) {
+        int blad = errno;
+        close(fd);
+        errno = blad;
+        return -1;
     }
-    nazwa[i] = '\0';
-    snprintf(wyj, dl, "%s/cykle/%s.json", katalog, nazwa);
+    return fd;
+}
+
+int cykl_wykonaj(const cykl_zlecenie *z, cykl_wynik *w) {
+    return wykonaj_z_blokada(z, w, zarezerwuj_tor(z->konf->katalog_roboczy));
+}
+
+/* Rozdziel wyniki dwóch konfiguracji nawet przy tym samym ID i wspólnym tor.lock. */
+int cykl_nazwa_wyniku(const konf_t *k, const char *komenda, char *wyj, size_t dl) {
+    char strumien[160], sha[65];
+    j_bufor b = {0};
+    konf_strumien(k, strumien, sizeof strumien);
+    int blad = j_bufor_dopisz(&b, k->plik_stanu, strlen(k->plik_stanu) + 1) ||
+               j_bufor_dopisz(&b, strumien, strlen(strumien) + 1) ||
+               j_bufor_dopisz(&b, komenda, strlen(komenda)) || kr_sha256_hex(b.dane, b.dl, sha);
+    j_bufor_zwolnij(&b);
+    return blad || (size_t)snprintf(wyj, dl, "%s/cykle/%s.json", k->katalog_roboczy, sha) >= dl ? -1 : 0;
 }
 
 int cykl_zapisz_wynik(const char *katalog, const cykl_zlecenie *z, const cykl_wynik *w) {
@@ -410,8 +497,15 @@ int cykl_zapisz_wynik(const char *katalog, const cykl_zlecenie *z, const cykl_wy
     const char *nazwy[4] = {"ptt_on", "audio_start", "audio_stop", "ptt_off"};
     snprintf(sciezka, sizeof sciezka, "%s/cykle", katalog);
     mkdir(sciezka, 0700);
-    cykl_nazwa_wyniku(katalog, z->komenda, sciezka, sizeof sciezka);
+    if (cykl_nazwa_wyniku(z->konf, z->komenda, sciezka, sizeof sciezka)) {
+        j_zwolnij(d);
+        return -1;
+    }
     snprintf(tymczasowy, sizeof tymczasowy, "%s.tmp", sciezka);
+    char strumien[160];
+    konf_strumien(z->konf, strumien, sizeof strumien);
+    j_ustaw_tekst(d, "strumien", strumien);
+    j_ustaw_tekst(d, "plik_stanu", z->konf->plik_stanu);
     j_ustaw_tekst(d, "komenda", z->komenda);
     j_ustaw_tekst(d, "funkcja", z->funkcja);
     j_ustaw_tekst(d, "wynik", w->wynik);
@@ -436,19 +530,30 @@ int cykl_zapisz_wynik(const char *katalog, const cykl_zlecenie *z, const cykl_wy
 }
 
 pid_t cykl_uruchom_w_tle(const cykl_zlecenie *z, char *blad, size_t dlb) {
+    int fd = zarezerwuj_tor(z->konf->katalog_roboczy);
+    if (fd < 0) {
+        int e = errno;
+        snprintf(blad, dlb, "rezerwacja toru: %s", strerror(e));
+        errno = e;
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
-        snprintf(blad, dlb, "fork: %s", strerror(errno));
+        int e = errno;
+        close(fd);
+        snprintf(blad, dlb, "fork: %s", strerror(e));
+        errno = e;
         return -1;
     }
     if (pid == 0) {
         cykl_wynik w;
         setpgid(0, 0); /* osobna grupa procesów: Ctrl-C odbiornika nie przerywa trwającego sygnału */
-        proces_zamknij_deskryptory(NULL, 0); /* m.in. blokada instancji odbiornika */
-        cykl_wykonaj(z, &w);
+        proces_zamknij_deskryptory(&fd, 1);
+        wykonaj_z_blokada(z, &w, fd);
         if (cykl_zapisz_wynik(z->konf->katalog_roboczy, z, &w))
             dz(D_ERROR, "zdarzenie=BLAD_ZAPISU_WYNIKU komenda=%s", z->komenda);
         _exit(0);
     }
+    close(fd);
     return pid;
 }

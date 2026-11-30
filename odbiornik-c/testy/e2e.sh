@@ -6,7 +6,7 @@ TU=$(cd "$(dirname "$0")/.." && pwd)
 BIN="$TU/odbiornik-iot-feed"
 LAB="$TU/../odbiornik/stanowisko_testowe.py"
 T=$(mktemp -d)
-PORT=${PORT:-18091}
+PORT=${PORT:-0}
 trap 'kill $SERWER 2>/dev/null || true; rm -rf "$T"' EXIT
 
 blad() { echo "E2E BŁĄD: $*" >&2; exit 1; }
@@ -24,8 +24,9 @@ with wave.open(k + "/alarm.wav", "wb") as w:
         ramki += struct.pack("<h", int(round(0.8 * math.sin(faza) * 32767)))
     w.writeframes(bytes(ramki))
 d = open(k + "/alarm.wav", "rb").read()
-json.dump({"wersja": "e2e-1", "funkcje": {"ALARM": {"plik": "alarm.wav", "sha256": hashlib.sha256(d).hexdigest(),
-          "rozmiar": len(d), "format": "pcm16", "fs": 8000, "kanaly": 1, "czas_ms": 2000}}}, open(k + "/manifest.json", "w"))
+wpis = {"plik": "alarm.wav", "sha256": hashlib.sha256(d).hexdigest(), "rozmiar": len(d),
+        "format": "pcm16", "fs": 8000, "kanaly": 1, "czas_ms": 2000}
+json.dump({"wersja": "e2e-1", "funkcje": {"ALARM": wpis, "ODWOLANIE": wpis}}, open(k + "/manifest.json", "w"))
 EOF
 
 # 2. Stanowisko: START dla 2061011 opublikowany 3 s po starcie serwera.
@@ -51,7 +52,8 @@ K="$T/lab/konfiguracja-lab.json"
 
 "$BIN" sprawdz -k "$K" > "$T/sprawdz.log" 2>&1 || { cat "$T/sprawdz.log"; blad "sprawdz"; }
 "$BIN" inicjalizuj -k "$K" > /dev/null 2>&1 || blad "inicjalizuj"
-sleep 4
+# Publikacja po 3 s zostaje widoczna najpóźniej w następnym przedziale 5 s.
+sleep 8
 "$BIN" uruchom --raz -k "$K" > "$T/uruchom1.log" 2>&1 || blad "uruchom 1"
 grep -q "zdarzenie=START_CYKLU" "$T/uruchom1.log" || { cat "$T/uruchom1.log"; blad "brak START_CYKLU"; }
 sleep 4 # Tpre + 2 s audio + Tpost; nadzorca pracuje dalej po zakończeniu procesu odbiornika

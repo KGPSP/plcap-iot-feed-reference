@@ -11,9 +11,6 @@
 #include "stan.h"
 #include "terc.h"
 
-static const char *const POLA_FEEDU[] = {"profile", "profileVersion", "environment", "dictionaryVersion",
-                                         "generatedAt", "sequence", "feedExpiresAt", "activeCommands",
-                                         "eventWindow", "signature"};
 static const char *const POLA_KOMENDY[] = {"iotCommandId", "commandType", "targetDeviceClass", "signalCode",
                                            "capIdentifier", "capMsgType", "capStatus", "capReferences", "state",
                                            "commandSequence", "replacesCommandIds", "area", "actionNotBefore",
@@ -23,7 +20,7 @@ int lista_dodaj(lista_t *l, const void *e) {
     if (l->n == l->poj) {
         size_t nowa = l->poj ? l->poj * 2 : 8;
         const void **t = realloc(l->el, nowa * sizeof *t);
-        if (!t) return -1;
+        if (!t) { l->blad = 1; return -1; }
         l->el = t;
         l->poj = nowa;
     }
@@ -48,11 +45,11 @@ void ocena_zwolnij(ocena_t *o) {
 }
 
 const char *ocena_funkcja(const char *typ, const char *kod) {
-    /* Mapowanie dotyczy profilu 0.1 i słownika 2026.1. Aktualne metadane
-       publikuje Operator pod /api/v1/iot/profile i /api/v1/iot/dictionaries. */
+    /* Rozpoznanie funkcji nie zastępuje przypięcia profilu sprawdzanego w podstawa(). */
     if (!typ || !kod) return NULL;
     if (strcmp(typ, "START") == 0 && strcmp(kod, "SIREN_ALARM_MODULATED_3M") == 0) return "ALARM";
     if (strcmp(typ, "CANCEL_PENDING") == 0 && strcmp(kod, "SIREN_CANCEL_PENDING") == 0) return "ANULOWANIE";
+    if (strcmp(typ, "ALL_CLEAR") == 0 && strcmp(kod, "SIREN_ALL_CLEAR_CONTINUOUS_3M") == 0) return "ODWOLANIE";
     return NULL;
 }
 
@@ -70,12 +67,6 @@ static const char *opis(const j_wartosc *w) {
     return t ? t : "?";
 }
 
-static int na_liscie(const char (*lista)[32], size_t n, const char *t) {
-    for (size_t i = 0; t && i < n; i++)
-        if (strcmp(lista[i], t) == 0) return 1;
-    return 0;
-}
-
 static void pomin(ocena_t *o, const j_wartosc *k, const char *fmt, ...) {
     char bufor[160];
     va_list ap;
@@ -84,34 +75,14 @@ static void pomin(ocena_t *o, const j_wartosc *k, const char *fmt, ...) {
     va_end(ap);
     char *kopia = strdup(bufor);
     const char *id = j_tekst(j_pole(k, "iotCommandId"));
-    if (!kopia) return;
+    if (!kopia) { o->pominiete_powod.blad = 1; return; }
     lista_dodaj(&o->pominiete_id, id ? id : "?");
-    lista_dodaj(&o->pominiete_powod, kopia);
+    if (lista_dodaj(&o->pominiete_powod, kopia)) free(kopia);
 }
 
 static int okno(const j_wartosc *k, int64_t *od, int64_t *do_) {
     return czas_iso_parsuj(j_tekst(j_pole(k, "actionNotBefore")), od) ||
            czas_iso_parsuj(j_tekst(j_pole(k, "actionNotAfter")), do_);
-}
-
-/* Wspólne kontrole komendy; NULL = przeszła, inaczej zapisuje przyczynę w bufor. */
-static const char *podstawa(const j_wartosc *k, const konf_t *konf, char *bufor, size_t dl) {
-    int64_t a, b;
-    for (size_t i = 0; i < sizeof POLA_KOMENDY / sizeof *POLA_KOMENDY; i++)
-        if (!j_pole(k, POLA_KOMENDY[i])) return "komenda_niekompletna";
-    const char *id = j_tekst(j_pole(k, "iotCommandId"));
-    if (!id || !id[0]) return "komenda_niekompletna";
-    const char *klasa = j_tekst(j_pole(k, "targetDeviceClass"));
-    if (!klasa || strcmp(klasa, konf->klasa) != 0) {
-        snprintf(bufor, dl, "inna_klasa:%s", opis(j_pole(k, "targetDeviceClass")));
-        return bufor;
-    }
-    if (!ocena_funkcja(j_tekst(j_pole(k, "commandType")), j_tekst(j_pole(k, "signalCode")))) {
-        snprintf(bufor, dl, "nieznana_para:%s/%s", opis(j_pole(k, "commandType")), opis(j_pole(k, "signalCode")));
-        return bufor;
-    }
-    if (okno(k, &a, &b)) return "zly_format_okna";
-    return NULL;
 }
 
 static int obejmuje(const j_wartosc *k, const konf_t *konf) {
@@ -126,6 +97,42 @@ static int obejmuje(const j_wartosc *k, const konf_t *konf) {
     return 0;
 }
 
+/* Wspólne kontrole komendy; NULL = przeszła, inaczej zapisuje przyczynę w bufor. */
+static const char *podstawa(const j_wartosc *k, const konf_t *konf, char *bufor, size_t dl) {
+    int64_t a, b;
+    for (size_t i = 0; i < sizeof POLA_KOMENDY / sizeof *POLA_KOMENDY; i++)
+        if (!j_pole(k, POLA_KOMENDY[i])) return "komenda_niekompletna";
+    const char *id = j_tekst(j_pole(k, "iotCommandId"));
+    if (!id || !id[0]) return "komenda_niekompletna";
+    const char *klasa = j_tekst(j_pole(k, "targetDeviceClass"));
+    if (!klasa || strcmp(klasa, konf->klasa) != 0) {
+        snprintf(bufor, dl, "inna_klasa:%s", opis(j_pole(k, "targetDeviceClass")));
+        return bufor;
+    }
+    if (!obejmuje(k, konf)) return "poza_obszarem";
+    const char *typ = j_tekst(j_pole(k, "commandType"));
+    if (!ocena_funkcja(typ, j_tekst(j_pole(k, "signalCode"))) ||
+        (!konf_v02(konf) && typ && strcmp(typ, "ALL_CLEAR") == 0)) {
+        snprintf(bufor, dl, "nieznana_para:%s/%s", opis(j_pole(k, "commandType")), opis(j_pole(k, "signalCode")));
+        return bufor;
+    }
+    if (okno(k, &a, &b)) return "zly_format_okna";
+    if (strcmp(opis(j_pole(k, "capStatus")), "Actual")) {
+        snprintf(bufor, dl, "capStatus:%s", opis(j_pole(k, "capStatus")));
+        return bufor;
+    }
+    if (strcmp(typ, "CANCEL_PENDING") && strcmp(opis(j_pole(k, "state")), "Published")) {
+        snprintf(bufor, dl, "state:%s", opis(j_pole(k, "state")));
+        return bufor;
+    }
+    return NULL;
+}
+
+int ocena_lokalna(const j_wartosc *k, const konf_t *konf) {
+    char powod[160];
+    return podstawa(k, konf, powod, sizeof powod) == NULL;
+}
+
 static int64_t horyzont(const j_wartosc *feed) {
     int64_t maks = 0, t;
     const j_wartosc *tab[2] = {j_pole(feed, "activeCommands"), j_pole(feed, "eventWindow")};
@@ -137,15 +144,37 @@ static int64_t horyzont(const j_wartosc *feed) {
     return maks + RETENCJA_US;
 }
 
+int64_t ocena_retencja(const j_wartosc *k, const konf_t *konf, int64_t domyslna) {
+    int64_t koniec;
+    if (konf_v02(konf) && czas_iso_parsuj(j_tekst(j_pole(k, "actionNotAfter")), &koniec) == 0)
+        return koniec + 180LL * US_NA_S + RETENCJA_US;
+    return domyslna;
+}
+
+static const char *integralnosc_02(const j_wartosc *komendy) {
+    for (size_t i = 0; i < komendy->n_el; i++) {
+        const j_wartosc *k = komendy->el[i];
+        const char *id = j_tekst(j_pole(k, "iotCommandId"));
+        const char *typ = j_tekst(j_pole(k, "commandType"));
+        int64_t od, do_;
+        if (!id || !id[0]) return "command-id-missing";
+        if (okno(k, &od, &do_) || od > do_) return "command-window-invalid";
+        if (typ && strcmp(typ, "ALL_CLEAR") == 0 && do_ - od != 300LL * US_NA_S) return "all-clear-window";
+    }
+    return NULL;
+}
+
 typedef struct {
     const j_wartosc *k;
     long long klucz;
     int nieliczbowy;
+    int priorytet;
     size_t indeks;
 } poz_t;
 
 static int porownaj_poz(const void *a, const void *b) {
     const poz_t *x = a, *y = b;
+    if (x->priorytet != y->priorytet) return x->priorytet - y->priorytet;
     if (x->nieliczbowy != y->nieliczbowy) return x->nieliczbowy - y->nieliczbowy;
     if (!x->nieliczbowy && x->klucz != y->klucz) return x->klucz < y->klucz ? -1 : 1;
     return (x->indeks > y->indeks) - (x->indeks < y->indeks); /* sortowanie stabilne */
@@ -153,38 +182,50 @@ static int porownaj_poz(const void *a, const void *b) {
 
 int ocen_feed(const j_wartosc *feed, const j_wartosc *stan, const konf_t *konf, int64_t teraz, ocena_t *o) {
     /* Ocena zwraca plan decyzji. Zapis stanu i wywołanie adaptera następują w odbiornik.c. */
-    char brak[256] = "";
     long long seq;
     int64_t wygasa, wygenerowano;
     kr_wpis klucze[K_MAKS_KLUCZY];
     memset(o, 0, sizeof *o);
-    if (!feed || feed->typ != J_OBIEKT) return odrzuc(o, "niepoprawny_json");
-    for (size_t i = 0; i < sizeof POLA_FEEDU / sizeof *POLA_FEEDU; i++)
-        if (!j_pole(feed, POLA_FEEDU[i]))
-            snprintf(brak + strlen(brak), sizeof brak - strlen(brak), "%s%s", brak[0] ? "," : "", POLA_FEEDU[i]);
-    if (brak[0]) return odrzuc(o, "brak_pol:%s", brak);
-    const char *profil = j_tekst(j_pole(feed, "profile"));
-    if (!profil || strcmp(profil, PROFIL_IOT) != 0) return odrzuc(o, "inny_profil:%s", opis(j_pole(feed, "profile")));
-    const char *srod = j_tekst(j_pole(feed, "environment"));
-    if (!srod || strcmp(srod, konf->srodowisko) != 0)
-        return odrzuc(o, "inne_srodowisko:%s", opis(j_pole(feed, "environment")));
-    if (!na_liscie((const char(*)[32])konf->wersje_profilu, konf->n_wp, j_tekst(j_pole(feed, "profileVersion"))))
+    size_t n_kl = konf_aktywne_klucze(konf, teraz, klucze, K_MAKS_KLUCZY);
+    if (!podpis_sprawdz(feed, klucze, n_kl, o->powod, sizeof o->powod)) return 0;
+
+    if (strcmp(konf->srodowisko, "demo") && strcmp(konf->srodowisko, "production"))
+        return odrzuc(o, "environment-not-configured");
+    int v02 = konf_v02(konf);
+    if (konf->n_wp != 1 || konf->n_ws != 1 || (!v02 && strcmp(konf->wersje_profilu[0], "0.1")) ||
+        strcmp(konf->wersje_slownika[0], v02 ? "2026.2" : "2026.1"))
+        return odrzuc(o, "konfiguracja_strumienia");
+    if (strcmp(opis(j_pole(feed, "profile")), PROFIL_IOT))
+        return odrzuc(o, "inny_profil:%s", opis(j_pole(feed, "profile")));
+    if (strcmp(opis(j_pole(feed, "profileVersion")), v02 ? "0.2" : "0.1"))
         return odrzuc(o, "nieobslugiwana_wersja_profilu:%s", opis(j_pole(feed, "profileVersion")));
-    if (!na_liscie((const char(*)[32])konf->wersje_slownika, konf->n_ws, j_tekst(j_pole(feed, "dictionaryVersion"))))
+    if (strcmp(opis(j_pole(feed, "dictionaryVersion")), v02 ? "2026.2" : "2026.1"))
         return odrzuc(o, "nieobslugiwana_wersja_slownika:%s", opis(j_pole(feed, "dictionaryVersion")));
-    const j_wartosc *komendy = j_pole(feed, "activeCommands");
-    if (komendy->typ != J_TABLICA || j_pole(feed, "eventWindow")->typ != J_TABLICA) return odrzuc(o, "zla_struktura");
-    if (!j_calkowita(j_pole(feed, "sequence"), &seq) || seq < 0) return odrzuc(o, "zla_sekwencja");
+    if (strcmp(opis(j_pole(feed, "environment")), konf->srodowisko))
+        return odrzuc(o, "inne_srodowisko:%s", opis(j_pole(feed, "environment")));
+    char strumien[112];
+    konf_strumien(konf, strumien, sizeof strumien);
+    const char *przypiety = stan_tekst(stan, "strumien");
+    if (przypiety && strcmp(przypiety, strumien)) return odrzuc(o, "inny_strumien_stanu");
+    if (strcmp(konf->klasa, "SIREN_CONTROLLER")) return odrzuc(o, "device-class-invalid");
+    if (!konf->n_terc || konf->n_terc > K_MAKS_TERC) return odrzuc(o, "device-teryt-invalid");
+    for (size_t i = 0; i < konf->n_terc; i++)
+        if (!terc_kod_urzadzenia(konf->terc[i])) return odrzuc(o, "device-teryt-invalid");
     if (czas_iso_parsuj(j_tekst(j_pole(feed, "feedExpiresAt")), &wygasa) ||
         czas_iso_parsuj(j_tekst(j_pole(feed, "generatedAt")), &wygenerowano))
         return odrzuc(o, "zly_format_czasu");
     if (teraz >= wygasa) return odrzuc(o, "feed_wygasl");
     if (wygenerowano - teraz > (int64_t)konf->max_rozjazd_s * US_NA_S)
         return odrzuc(o, "feed_z_przyszlosci_sprawdz_zegar");
+    if (!j_calkowita(j_pole(feed, "sequence"), &seq) || seq < 0 || seq >= J_MAKS_CALKOWITA)
+        return odrzuc(o, "zla_sekwencja");
     if (seq == stan_sekwencja(stan)) return odrzuc(o, "kopia_bez_zmian");
     if (seq < stan_sekwencja(stan)) return odrzuc(o, "sekwencja_starsza_niz_zapisana");
-    size_t n_kl = konf_aktywne_klucze(konf, teraz, klucze, K_MAKS_KLUCZY);
-    if (!podpis_sprawdz(feed, klucze, n_kl, o->powod, sizeof o->powod)) return 0;
+    const j_wartosc *komendy = j_pole(feed, "activeCommands"), *zdarzenia = j_pole(feed, "eventWindow");
+    if (!komendy || komendy->typ != J_TABLICA || !zdarzenia || zdarzenia->typ != J_TABLICA)
+        return odrzuc(o, "zla_struktura");
+    const char *wada = v02 ? integralnosc_02(komendy) : NULL;
+    if (wada) return odrzuc(o, "%s", wada);
 
     /* Dopiero po pełnej weryfikacji: kwalifikacja komend. */
     o->przyjety = 1;
@@ -192,13 +233,15 @@ int ocen_feed(const j_wartosc *feed, const j_wartosc *stan, const konf_t *konf, 
     o->zachowaj_do_us = horyzont(feed);
     poz_t *poz = calloc(komendy->n_el ? komendy->n_el : 1, sizeof *poz);
     size_t n = 0;
-    lista_t anulowane_teraz = {0};
+    lista_t anulowane_teraz = {0}, nowe_id = {0};
     char bufor[160];
     if (!poz) return odrzuc(o, "brak_pamieci");
     for (size_t i = 0; i < komendy->n_el; i++) {
         if (komendy->el[i]->typ != J_OBIEKT) continue;
         poz[n].k = komendy->el[i];
         poz[n].nieliczbowy = !j_calkowita(j_pole(komendy->el[i], "commandSequence"), &poz[n].klucz);
+        const char *typ = j_tekst(j_pole(poz[n].k, "commandType"));
+        poz[n].priorytet = typ && strcmp(typ, "ALL_CLEAR") == 0 ? 1 : 0;
         poz[n].indeks = i;
         n++;
     }
@@ -210,7 +253,7 @@ int ocen_feed(const j_wartosc *feed, const j_wartosc *stan, const konf_t *konf, 
         const char *typ = j_tekst(j_pole(k, "commandType")), *cid = j_tekst(j_pole(k, "iotCommandId"));
         int64_t od, do_;
         if (!typ || strcmp(typ, "CANCEL_PENDING") != 0) continue;
-        if (cid && stan_rekord(stan, "komendy", cid)) continue;
+        if (cid && (stan_obsluzone(stan, cid) || zawiera(&nowe_id, cid))) continue;
         const char *pw = podstawa(k, konf, bufor, sizeof bufor);
         if (pw) {
             pomin(o, k, "%s", pw);
@@ -225,49 +268,56 @@ int ocen_feed(const j_wartosc *feed, const j_wartosc *stan, const konf_t *konf, 
         for (size_t z = 0; zast && zast->typ == J_TABLICA && z < zast->n_el; z++) {
             const char *rid = j_tekst(zast->el[z]);
             int w_kopii = 0;
-            if (!rid || stan_rekord(stan, "komendy", rid)) continue; /* nieznany/rozstrzygnięty: no-op */
-            lista_dodaj(&anulowane_teraz, rid);
-            for (size_t j = 0; j < n; j++) {
-                const char *inny = j_tekst(j_pole(poz[j].k, "iotCommandId"));
-                if (inny && strcmp(inny, rid) == 0) w_kopii = 1;
+            if (!rid || stan_obsluzone(stan, rid)) continue; /* nieznany/rozstrzygnięty: no-op */
+            for (size_t j = 0; j < n && !w_kopii; j++) {
+                const j_wartosc *cel = poz[j].k;
+                const char *inny = j_tekst(j_pole(cel, "iotCommandId"));
+                if (inny && strcmp(inny, rid) == 0 && strcmp(opis(j_pole(cel, "commandType")), "START") == 0 &&
+                    ocena_lokalna(cel, konf)) w_kopii = 1;
             }
-            if ((stan_rekord(stan, "oczekujace", rid) || w_kopii) && !zawiera(&o->anulowane, rid))
+            const j_wartosc *oczekujacy = stan_rekord(stan, "oczekujace", rid);
+            const char *typ_stanu = j_tekst(j_pole(oczekujacy, "typ"));
+            int oczekuje_start = oczekujacy && (!typ_stanu || strcmp(typ_stanu, "START") == 0);
+            if ((oczekuje_start || w_kopii) && !zawiera(&anulowane_teraz, rid)) {
+                lista_dodaj(&anulowane_teraz, rid);
                 lista_dodaj(&o->anulowane, rid);
+                lista_dodaj(&nowe_id, rid);
+            }
         }
         lista_dodaj(&o->przetworzone_anulowania, cid);
+        lista_dodaj(&nowe_id, cid);
     }
 
-    /* 2. START. */
+    /* 2. START, następnie ALL_CLEAR w profilu 0.2. */
     for (size_t i = 0; i < n; i++) {
         const j_wartosc *k = poz[i].k;
         const char *typ = j_tekst(j_pole(k, "commandType")), *cid = j_tekst(j_pole(k, "iotCommandId"));
         int64_t od, do_;
         if (typ && strcmp(typ, "CANCEL_PENDING") == 0) continue;
-        if (cid && (stan_rekord(stan, "komendy", cid) || zawiera(&anulowane_teraz, cid))) continue;
+        if (cid && (stan_obsluzone(stan, cid) || zawiera(&nowe_id, cid))) continue;
         const char *pw = podstawa(k, konf, bufor, sizeof bufor);
         if (pw) {
             pomin(o, k, "%s", pw);
             continue;
         }
-        const char *cs = j_tekst(j_pole(k, "capStatus")), *st = j_tekst(j_pole(k, "state"));
-        if (!cs || strcmp(cs, "Actual") != 0) {
-            pomin(o, k, "capStatus:%s", opis(j_pole(k, "capStatus")));
-            continue;
-        }
-        if (!st || strcmp(st, "Published") != 0) {
-            pomin(o, k, "state:%s", opis(j_pole(k, "state")));
-            continue;
-        }
-        if (!obejmuje(k, konf)) {
-            pomin(o, k, "poza_obszarem");
-            continue;
-        }
         okno(k, &od, &do_);
         if (teraz < od) lista_dodaj(&o->oczekujace, k);         /* ocena ponowna w kolejnej kopii */
-        else if (teraz > do_) lista_dodaj(&o->po_oknie, cid);   /* równo actionNotAfter jeszcze wykonuje */
-        else lista_dodaj(&o->do_uruchomienia, k);
+        else if (teraz > do_) {
+            if (v02) pomin(o, k, "outside-window");
+            else lista_dodaj(&o->po_oknie, cid);
+        } else {
+            lista_dodaj(&nowe_id, cid);
+            lista_dodaj(&o->do_uruchomienia, k);
+        }
     }
+    if (anulowane_teraz.blad || nowe_id.blad || o->do_uruchomienia.blad || o->anulowane.blad ||
+        o->oczekujace.blad || o->przetworzone_anulowania.blad || o->po_oknie.blad ||
+        o->pominiete_id.blad || o->pominiete_powod.blad) odrzuc(o, "brak_pamieci");
+    else if (v02 && stan_pojemnosc(stan, (const char *const *)nowe_id.el, nowe_id.n, &o->ostrzezenie_pojemnosci))
+        odrzuc(o, "capacity-exceeded");
+    free(nowe_id.el);
     free(anulowane_teraz.el);
     free(poz);
-    return 1;
+    if (!o->przyjety) ocena_zwolnij(o);
+    return o->przyjety;
 }

@@ -47,6 +47,8 @@ typedef struct {
 
 /* Parsowanie. Zwraca NULL i opis w `blad` przy błędzie. */
 j_wartosc *j_parsuj(const char *dane, size_t dl, char *blad, size_t dl_bledu);
+/* Osobny budżet liczby kluczy obiektu, np. dla trwałej historii urządzenia. */
+j_wartosc *j_parsuj_z_limitem(const char *dane, size_t dl, char *blad, size_t dl_bledu, size_t maks_kluczy);
 void j_zwolnij(j_wartosc *w);
 
 /* Odczyt. */

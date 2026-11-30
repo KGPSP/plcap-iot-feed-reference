@@ -6,23 +6,35 @@
 #include <time.h>
 
 #include "audio.h"
+#include "czas.h"
 
 typedef struct {
     FILE *f;
     int tempo;
+    int64_t poczatek_us;
+    int64_t ramki;
+    int cisza;
 } plik_t;
 
+/* Jeden zegar dla całego nagrania. Narzut zapisu i planisty nie kumuluje się. */
 static void czekaj_ramki(const audio_t *a, size_t n) {
-    /* Tempo testu zależy od odmierzania każdego bloku. Czas zapisu i pracy systemu
-       sumuje się między blokami. Wynik próby długiego pliku jest w ../../WERYFIKACJA.md. */
-    long long ns = (long long)n * 1000000000LL / a->fs;
-    struct timespec ts = {(time_t)(ns / 1000000000LL), (long)(ns % 1000000000LL)};
-    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    plik_t *p = a->dane;
+    p->ramki += (int64_t)n;
+    int64_t termin = p->poczatek_us + p->ramki * US_NA_S / a->fs;
+    int64_t pozostalo;
+    while ((pozostalo = termin - czas_monotoniczny_us()) > 0) {
+        struct timespec t = {(time_t)(pozostalo / US_NA_S), (long)(pozostalo % US_NA_S) * 1000};
+        if (nanosleep(&t, NULL) && errno != EINTR) break;
     }
 }
 
 static int zapisz(audio_t *a, const int16_t *r, size_t n, int cisza, char *blad, size_t dlb) {
     plik_t *p = a->dane;
+    if (!p->poczatek_us || p->cisza != cisza) {
+        p->poczatek_us = czas_monotoniczny_us();
+        p->ramki = 0;
+        p->cisza = cisza;
+    }
     if (!cisza) {
         for (size_t i = 0; i < n * (size_t)a->kanaly; i++) { /* jawnie little-endian */
             unsigned char b[2] = {(unsigned char)(r[i] & 0xFF), (unsigned char)(((uint16_t)r[i] >> 8) & 0xFF)};
