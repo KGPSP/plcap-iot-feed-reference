@@ -35,6 +35,7 @@ struct odbiornik_s {
     int (*tor_zajety)(odbiornik_t *o);
     pid_t potomek;
     int bledy;
+    int odczyt_ok; /* status odczytu dla --raz, niezależny od wyniku adaptera */
     int gotowosc_alarm;
     int ptt_niepewny;
     int blad_stanu;

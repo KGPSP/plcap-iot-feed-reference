@@ -51,6 +51,19 @@ static void test_profil_iot_kontrakt(void) {
     ocena_zwolnij(&oc);
     j_zwolnij(f);
 
+    for (int wariant = 0; wariant < 4; wariant++) {
+        k[0] = komenda((opcje_komendy){0});
+        k[1] = komenda(odwolanie);
+        if (wariant == 0) j_usun(k[1], "announcedCommandId");
+        if (wariant == 1) j_ustaw_tekst(k[1], "announcedCommandId", "");
+        if (wariant == 2) j_dodaj(j_pole_m(k[1], "replacesCommandIds"), j_nowy_tekst("iot-start-A"));
+        if (wariant == 3) j_ustaw_tekst(k[0], "announcedCommandId", "inny");
+        f = feed(T0, k, 2, opcje_02);
+        SPRAWDZ(!ocen_feed(f, stan, &konf, T0, &oc) && oc.do_uruchomienia.n == 0);
+        SPRAWDZ_TEKST(oc.powod, wariant == 3 ? "unexpected-announced-command-id" : "all-clear-reference");
+        ocena_zwolnij(&oc);
+        j_zwolnij(f);
+    }
     odwolanie.okno_s = 299;
     odwolanie.terc = "1465011";
     k[0] = komenda((opcje_komendy){0});

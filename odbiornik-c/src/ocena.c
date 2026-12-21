@@ -117,11 +117,17 @@ static const char *podstawa(const j_wartosc *k, const konf_t *konf, char *bufor,
         return bufor;
     }
     if (okno(k, &a, &b)) return "zly_format_okna";
+    const char *msg = opis(j_pole(k, "capMsgType"));
+    if ((!strcmp(typ, "START") && strcmp(msg, "Alert") && strcmp(msg, "Update")) ||
+        (!strcmp(typ, "CANCEL_PENDING") && strcmp(msg, "Cancel"))) {
+        snprintf(bufor, dl, "capMsgType:%s", msg);
+        return bufor;
+    }
     if (strcmp(opis(j_pole(k, "capStatus")), "Actual")) {
         snprintf(bufor, dl, "capStatus:%s", opis(j_pole(k, "capStatus")));
         return bufor;
     }
-    if (strcmp(typ, "CANCEL_PENDING") && strcmp(opis(j_pole(k, "state")), "Published")) {
+    if (strcmp(opis(j_pole(k, "state")), "Published")) {
         snprintf(bufor, dl, "state:%s", opis(j_pole(k, "state")));
         return bufor;
     }
@@ -159,7 +165,13 @@ static const char *integralnosc_02(const j_wartosc *komendy) {
         int64_t od, do_;
         if (!id || !id[0]) return "command-id-missing";
         if (okno(k, &od, &do_) || od > do_) return "command-window-invalid";
-        if (typ && strcmp(typ, "ALL_CLEAR") == 0 && do_ - od != 300LL * US_NA_S) return "all-clear-window";
+        const j_wartosc *powiazanie = j_pole(k, "announcedCommandId");
+        if (typ && !strcmp(typ, "ALL_CLEAR")) {
+            if (do_ - od != 300LL * US_NA_S) return "all-clear-window";
+            const char *cel = j_tekst(powiazanie);
+            const j_wartosc *zast = j_pole(k, "replacesCommandIds");
+            if (!cel || !cel[0] || !zast || zast->typ != J_TABLICA || zast->n_el) return "all-clear-reference";
+        } else if (powiazanie) return "unexpected-announced-command-id";
     }
     return NULL;
 }

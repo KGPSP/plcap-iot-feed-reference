@@ -14,13 +14,40 @@ python -m unittest -v test_odbiornik_iot_feed.py
 python odbiornik_iot_feed.py --wersja
 ```
 
-Do publicznego sprawdzenia użyj kopii [konfiguracji przykładowej](konfiguracja.przyklad.json) z TERC punktu i potwierdzonym kluczem. `sprawdz` wykonuje odczyty i sprawdza podpis bieżącej kopii. Ścieżka `plik_stanu` będzie potrzebna przy `inicjalizuj` oraz `uruchom`. [Skąd wziąć dane](../ZRODLA.md)
+Do pierwszej próby połączenia z alarm.gov.pl użyj [konfiguracji przykładowej](konfiguracja.przyklad.json) w trybie obserwacji. Priorytetem przed instalacją jest potwierdzenie klucza i TERC punktu. `sprawdz` wykonuje odczyty i sprawdza podpis bieżącej kopii. Ścieżka `plik_stanu` będzie potrzebna przy `inicjalizuj` oraz `uruchom`. [Skąd wziąć dane](../ZRODLA.md)
 
 ```sh
 python odbiornik_iot_feed.py sprawdz -k konfiguracja.przyklad.json
 ```
 
 [Wspólne stanowisko](../INTEGRACJA.md#4-uruchom-obie-implementacje-na-tym-samym-stanowisku) generuje własną konfigurację i klucz. Polecenie `uruchom --raz` wykonuje jedno pobranie. Globalną opcję `--debug` umieść przed `uruchom`. Oczekiwaną kwalifikację potwierdza wpis `zdarzenie=OBSERWACJA` i rekord w `stan-*.json`.
+
+## Instalacja w systemd na Debianie
+
+Poniższy przykład zakłada nową instalację w trybie obserwacji. Wykonaj polecenia w katalogu `odbiornik/`. Usługa korzysta z pakietu `python3-cryptography` w systemowym Pythonie. Przy aktualizacji zachowaj własną konfigurację, klucze i stan. [Przejście z instalacji testowej](../INTEGRACJA.md#konfiguracja-dla-produkcji)
+
+```sh
+sudo apt install python3 python3-cryptography ca-certificates
+sudo useradd --system --home /var/lib/odbiornik-iot-feed --shell /usr/sbin/nologin odbiornik
+sudo install -d -o odbiornik -g odbiornik -m 0750 /var/lib/odbiornik-iot-feed
+sudo install -d -m 0755 /opt/odbiornik-iot-feed /etc/odbiornik-iot-feed/klucze
+sudo install -m 0644 odbiornik_iot_feed.py README.md /opt/odbiornik-iot-feed/
+sudo install -m 0644 klucze/plcap-iot-gov-2026-01.pem /etc/odbiornik-iot-feed/klucze/
+sudo install -m 0644 konfiguracja.przyklad.json /etc/odbiornik-iot-feed/konfiguracja.json
+sudo install -m 0644 systemd/odbiornik-iot-feed.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Po wpisaniu właściwego TERC w pliku konfiguracji sprawdź odczyt na koncie usługi. Przy pierwszej instalacji zainicjalizuj stan i uruchom obserwację. Przy wznowieniu pracy pomiń inicjalizację.
+
+```sh
+konf=/etc/odbiornik-iot-feed/konfiguracja.json
+program=/opt/odbiornik-iot-feed/odbiornik_iot_feed.py
+sudo -u odbiornik /usr/bin/python3 "$program" sprawdz -k "$konf" &&
+sudo -u odbiornik /usr/bin/python3 "$program" inicjalizuj -k "$konf" &&
+sudo systemctl start odbiornik-iot-feed.service
+sudo journalctl -u odbiornik-iot-feed.service -n 30 --no-pager
+```
 
 ## Jak czytać kod
 

@@ -109,7 +109,7 @@ int konf_sprawdz_serwer(const char *serwer, int dopusc, char *wyj, size_t dl, ch
     int https = 0;
     size_t n = strlen(serwer);
     while (n && serwer[n - 1] == '/') n--;
-    if (n == 0 || n >= sizeof s) return blad_f(blad, dlb, "serwer: podaj adres, np. https://alarm.soia.info");
+    if (n == 0 || n >= sizeof s) return blad_f(blad, dlb, "serwer: podaj adres, np. https://alarm.gov.pl");
     memcpy(s, serwer, n);
     s[n] = '\0';
     if (strncmp(s, "https://", 8) == 0) {

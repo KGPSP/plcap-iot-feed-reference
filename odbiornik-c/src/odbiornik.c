@@ -256,13 +256,6 @@ static void loguj_raz(odbiornik_t *o, const char *id, const char *powod) {
     dz(D_INFO, "zdarzenie=KOMENDA_POMINIETA komenda=%s powod=%s", id, powod);
 }
 
-static int jest_json(const http_odp_t *r) {
-    const char *t = r->content_type;
-    size_t n = strcspn(t, ";");
-    while (n && t[n - 1] == ' ') n--;
-    return n == 16 && strncasecmp(t, "application/json", 16) == 0;
-}
-
 static double retry_after(const char *w, int64_t teraz) {
     int64_t t;
     if (!w[0]) return -1;
@@ -449,6 +442,7 @@ static int zastosuj(odbiornik_t *o, const ocena_t *oc, const j_wartosc *feed, co
     }
     j_zwolnij(o->stan);
     o->stan = stan;
+    dz(D_DEBUG, "zdarzenie=FEED_PRZYJETY sekwencja=%lld komend=%zu", seq, aktywne->n_el);
     o->partia = partia;
     o->nastepna = 0;
     o->sekwencja_potwierdzenia_partii = seq;
@@ -553,15 +547,18 @@ void odb_wznow_odroczone(odbiornik_t *o) {
 
 double odb_jeden_cykl(odbiornik_t *o) {
     const konf_t *k = o->konf;
+    o->odczyt_ok = 0;
     if (o->blad_stanu) return awaria(o, "zapis_stanu", "wymagane odtworzenie z trwałego stanu");
     int64_t teraz = o->teraz(o->zegar_ctx), wygasa;
     char url[320], blad[256], opis[320];
-    const char *etag = NULL, *zap = stan_tekst(o->stan, "ostatni_etag");
+    const char *etag = NULL;
     http_odp_t odp = {0};
     ocena_t oc;
     odb_odbierz_wyniki(o);
     if (o->blad_stanu) return awaria(o, "zapis_stanu", "błąd zapisu historii");
-    if (zap && czas_iso_parsuj(stan_tekst(o->stan, "feed_wygasa"), &wygasa) == 0 && teraz < wygasa)
+    const char *zap = o->odroczona ? o->odroczony_etag : stan_tekst(o->stan, "ostatni_etag");
+    const char *termin = o->odroczona ? j_tekst(j_pole(o->odroczona, "feedExpiresAt")) : stan_tekst(o->stan, "feed_wygasa");
+    if (zap && zap[0] && czas_iso_parsuj(termin, &wygasa) == 0 && teraz < wygasa)
         etag = zap;
     snprintf(url, sizeof url, "%s%s", k->serwer, odb_sciezka_feedu(k));
     if (o->transport(o->transport_ctx, url, etag, k->timeout_s, &odp, blad, sizeof blad)) {
@@ -576,8 +573,13 @@ double odb_jeden_cykl(odbiornik_t *o) {
     }
     double wynik = k->okres_s;
     if (odp.status == 304) {
-        dz(D_DEBUG, "zdarzenie=HTTP_304 bez nowej treści");
-        o->bledy = 0;
+        if (!etag || teraz >= wygasa) {
+            wynik = awaria(o, "http_304", "brak ważnej kopii dla odpowiedzi warunkowej");
+        } else {
+            dz(D_DEBUG, "zdarzenie=HTTP_304 bez nowej treści");
+            o->odczyt_ok = 1;
+            o->bledy = 0;
+        }
     } else if (odp.status == 429) {
         double ra = retry_after(odp.retry_after, teraz);
         wynik = ra > k->okres_s ? ra : k->okres_s;
@@ -594,15 +596,17 @@ double odb_jeden_cykl(odbiornik_t *o) {
     } else if (odp.status != 200) {
         snprintf(opis, sizeof opis, "http_%ld", odp.status);
         wynik = awaria(o, opis, "błąd dostępu albo konfiguracji adresu");
-    } else if (!jest_json(&odp)) {
+    } else if (!http_jest_json(&odp)) {
         snprintf(opis, sizeof opis, "Content-Type=%s (strona logowania? proxy?)", odp.content_type);
         wynik = awaria(o, "nie_json", opis);
     } else {
         int64_t data;
-        if (odp.date[0] && czas_http_parsuj(odp.date, &data) == 0 &&
-            llabs((long long)(teraz - data)) > (long long)k->max_rozjazd_s * US_NA_S) {
-            dz(D_ERROR, "zdarzenie=ZEGAR_NIEWIARYGODNY rozjazd=%.0f s - nowe wykonania zablokowane, sprawdź NTP",
-               (double)(teraz - data) / US_NA_S);
+        int jest_data = czas_http_parsuj(odp.date, &data) == 0;
+        if ((!jest_data && !strcmp(k->srodowisko, "production")) ||
+            (jest_data && llabs((long long)(teraz - data)) > (long long)k->max_rozjazd_s * US_NA_S)) {
+            zapomnij_odroczona(o);
+            wycofaj_partie(o);
+            dz(D_ERROR, "zdarzenie=ZEGAR_NIEWIARYGODNY Date=%s - sprawdź Date i NTP", odp.date);
         } else {
             j_wartosc *feed = j_parsuj(odp.cialo, odp.dl, blad, sizeof blad);
             if (!feed) {
@@ -616,7 +620,8 @@ double odb_jeden_cykl(odbiornik_t *o) {
                 if (!oc.przyjety) {
                     long long seq = -1;
                     j_calkowita(j_pole(feed, "sequence"), &seq);
-                    dz(strcmp(oc.powod, "kopia_bez_zmian") == 0 ? D_DEBUG : D_WARNING,
+                    o->odczyt_ok = strcmp(oc.powod, "kopia_bez_zmian") == 0;
+                    dz(o->odczyt_ok ? D_DEBUG : D_WARNING,
                        "zdarzenie=FEED_ODRZUCONY powod=%s sekwencja=%lld", oc.powod, seq);
                 } else if (o->odroczona && zapamietana > nowa) {
                     dz(D_WARNING, "zdarzenie=FEED_ODRZUCONY powod=starsza_od_odroczonej sekwencja=%lld", nowa);
@@ -629,10 +634,12 @@ double odb_jeden_cykl(odbiornik_t *o) {
                         snprintf(o->odroczony_etag, sizeof o->odroczony_etag, "%s", odp.etag);
                     }
                     dz(D_INFO, "zdarzenie=TOR_ZAJETY koperta_odroczona sekwencja=%lld", nowa);
+                    o->odczyt_ok = 1;
                 } else if (zastosuj(o, &oc, feed, odp.etag)) {
                     wynik = awaria(o, "zapis_stanu", "nie można zapisać stanu");
                 } else {
                     long long poprzednia = 0;
+                    o->odczyt_ok = stan_sekwencja(o->stan) == nowa;
                     if (j_calkowita(j_pole(o->odroczona, "sequence"), &poprzednia) &&
                         poprzednia <= stan_sekwencja(o->stan)) zapomnij_odroczona(o);
                 }

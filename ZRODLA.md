@@ -9,25 +9,26 @@
 
 Krajowa instrukcja konfiguracji odbiornika v0.1 z 8.09.2026, oznaczona „AKCEPTACJA – BIŁ KG PSP”, opisuje adresy API, konfigurację, zaufanie i próby klienta. Z6 do projektu wytycznych SOiA 0.5 z 10.09.2026 opisuje publiczny odczyt w ramach poziomu 0. [Instrukcja konfiguracji odbiornika](https://kgpsp.github.io/WYTYCZNE_SOIA/pdf/INSTRUKCJA_KONFIGURACJI_ODBIORNIKA_IOT_FEED_KRAJ_v0.1.pdf) · [Z6 — Publiczny IoT Feed](https://kgpsp.github.io/WYTYCZNE_SOIA/zalaczniki/Z6-POZIOM-0-PUBLICZNY-WYKAZ/)
 
-Instalacja testowa działa pod adresem `https://alarm.soia.info`. Docelowym adresem produkcyjnym jest `https://alarm.gov.pl`. Zestawienie poniżej dokumentuje odczyt **z instalacji testowej** z 18.11.2026. Wymienione adresy odpowiedziały wówczas na publiczne żądania `GET` kodem HTTP 200.
+### alarm.gov.pl
 
-| Co pobrać | Co zwróciła usługa | Adres |
-| --- | --- | --- |
-| Feed IoT | Podpisana koperta `PL-CAP-DIST-IOT` z `activeCommands` i informacyjnym `eventWindow`. Pole `environment` miało wartość `production`. | [GET /api/v1/iot/feed](https://alarm.soia.info/api/v1/iot/feed) |
-| Profil | `profileVersion` `0.1`, `direction` `one-way`, `readOnly` `true`, klasa `SIREN_CONTROLLER`. | [GET /api/v1/iot/profile](https://alarm.soia.info/api/v1/iot/profile) |
-| Słowniki | `dictionaryVersion` `2026.1`, kody `SIREN_ALARM_MODULATED_3M` i `SIREN_CANCEL_PENDING`. | [GET /api/v1/iot/dictionaries](https://alarm.soia.info/api/v1/iot/dictionaries) |
-| Kontrakt API | `PL-CAP API` w wersji `1.68.0`, format OpenAPI `3.1.1`. Wersja kontraktu API i wersja profilu IoT są osobnymi polami. | [GET /api/openapi.json](https://alarm.soia.info/api/openapi.json) · [GET /api/openapi.yaml](https://alarm.soia.info/api/openapi.yaml) |
-| Stan procesu API | `status` `ok`, `version` `0.6.0` i czas serwera. Gotowość konkretnego odbiornika ustala się na podstawie stanu i prób na urządzeniu. | [GET /api/healthz](https://alarm.soia.info/api/healthz) |
-| Zestaw kluczy | JSON z `current` i `previous`, identyfikatorami `kid`, PEM, odciskami i datami rotacji. | [GET /api/v1/iot/public-key](https://alarm.soia.info/api/v1/iot/public-key) |
-| Klucz PEM | Domyślnie bieżący klucz SPKI PEM. Parametr `kid` wybiera klucz z opublikowanego zestawu. | [GET /api/v1/iot/public-key.pem](https://alarm.soia.info/api/v1/iot/public-key.pem) |
+[Dokumentacja IoT Feed](https://alarm.gov.pl/dokumentacja/iot-feed) i [OpenAPI](https://alarm.gov.pl/api/openapi.json) opisują publiczne API. W dniu 21.12.2026 kontrakt API miał wersję `1.152.0`. Wszystkie poniższe zasoby zwróciły HTTP 200. W obu podpisanych kopertach pole `environment` miało wartość `production`.
 
-Dla JSON podaj `Accept: application/json`. Na tym hoście lista i feed alertów dla ludności mają adresy z prefiksem `/api/public/`. OpenAPI opisywał `alarm.soia.info` jako publiczną instancję demonstracyjną. Podpisana wartość `environment=production` identyfikuje strumień w zapisanej kopercie z tej instalacji testowej. Dla docelowego `alarm.gov.pl` dane zaufania i oczekiwane środowisko potwierdza osobno Operator. [Lista alertów](https://alarm.soia.info/api/public/alerts) · [Feed alertów](https://alarm.soia.info/api/public/feed.json) · [Opis serwerów w OpenAPI](https://alarm.soia.info/api/openapi.json)
+| Zasób | Profil 0.1 | Profil 0.2 |
+|---|---|---|
+| Podpisany wykaz komend | [feed](https://alarm.gov.pl/api/v1/iot/feed) | [0.2/feed](https://alarm.gov.pl/api/v1/iot/0.2/feed) |
+| Klasa i kody sygnałów | [profile](https://alarm.gov.pl/api/v1/iot/profile) | [0.2/profile](https://alarm.gov.pl/api/v1/iot/0.2/profile) |
+| Słownik | [2026.1](https://alarm.gov.pl/api/v1/iot/dictionaries) | [2026.2](https://alarm.gov.pl/api/v1/iot/0.2/dictionaries) |
+| Próbka podpisana 21.12.2026 o 21:52:55 UTC | [JSON 0.1](odbiornik/dane_testowe/feed-0.1-alarm-gov-pl-2026-12-21.json) | [JSON 0.2](odbiornik/dane_testowe/feed-0.2-alarm-gov-pl-2026-12-21.json) |
+
+Oba profile korzystają ze wspólnego [zestawu kluczy](https://alarm.gov.pl/api/v1/iot/public-key) i [klucza w PEM](https://alarm.gov.pl/api/v1/iot/public-key.pem). W [odczycie archiwalnym](odbiornik/dane_testowe/public-key-alarm-gov-pl-2026-12-21.json) bieżący klucz Ed25519 ma identyfikator `plcap-iot-gov-2026-01`, datę aktywacji 10.12.2026 i odcisk SHA-256 SPKI DER `60d70f1010bb4301a029c67db1e96d89772fff7d6c0a9464c6070dc2d0faa8eb`. Porównano odcisk obliczony z pliku PEM z wartością w JSON. Wynik potwierdzają testy z kluczami w [Pythonie](odbiornik/klucze/plcap-iot-gov-2026-01.pem) i [C](odbiornik-c/klucze/plcap-iot-gov-2026-01.pem). Te dane pochodzą z jednego serwisu.
 
 ## Klucz, odcisk i rotacja
 
 Oblicz SHA-256 z bajtów klucza w formacie **SPKI DER** i porównaj z odciskiem zwróconym w zestawie kluczy. Przed wpisaniem klucza do zaufanej konfiguracji potwierdź u Operatora powiązanie domeny, środowiska, `kid` i pełnego odcisku przez kanał niezależny od feedu. Przy rotacji uzgodnij datę aktywacji, okres równoległego zaufania i termin wycofania. Skorzystaj z kontaktu do Biura Informatyki i Łączności KG PSP lub z ustalonej drogi przez koordynatora SOiA. [Instrukcja krajowa, rozdz. 5](https://kgpsp.github.io/WYTYCZNE_SOIA/pdf/INSTRUKCJA_KONFIGURACJI_ODBIORNIKA_IOT_FEED_KRAJ_v0.1.pdf#page=6) · [KG PSP — Biura i wydziały](https://www.gov.pl/web/kgpsp/biura-kgpsp)
 
-Odczyt z testowego `alarm.soia.info` z 18.11.2026 pokazał `plcap-iot-soia-2026-02` jako bieżący klucz Ed25519, aktywowany 22.08.2026. Odcisk `cbdba8255dcef3885912d6b711a56d57463ecbece9cc6af00e0381dd19a7e014` obliczony z pobranego PEM zgadzał się z metadanymi, lokalnymi kopiami i odciskiem odnotowanym 8.09.2026 w instrukcji krajowej. Instrukcja opisuje ten zapis jako obserwację odpowiedzi API. Klucz i odcisk przytoczone w tym pomiarze odnoszą się do instalacji testowej. Produkcyjny PEM, jego `kid` i pełny odcisk dla `alarm.gov.pl` wymagają odrębnego potwierdzenia u Operatora. Poprzedni `plcap-iot-soia-2026-01` nadal był dostępny w `previous` i do pobrania w PEM. Pole `retiresAt` wskazywało 1.10.2026. [Zestaw kluczy Operatora](https://alarm.soia.info/api/v1/iot/public-key) · [Kopia odpowiedzi z 17.11.2026](odbiornik/dane_testowe/public-key-alarm-soia-2026-11-17.json) · [Przygotowanie produkcyjnego pliku stanu i konfiguracji](INTEGRACJA.md#konfiguracja-dla-produkcji)
+### Instalacja historyczna
+
+Próbka `alarm.soia.info` i klucz `plcap-iot-soia-2026-02` z listopada 2026 służą wyłącznie do testów archiwalnych. W tej instalacji również występowało `environment=production`. Oba przykłady produkcyjne korzystają wyłącznie z klucza dla alarm.gov.pl. [Dawny zestaw](odbiornik/dane_testowe/public-key-alarm-soia-2026-11-17.json) · [Dawny PEM](odbiornik/dane_testowe/plcap-iot-soia-2026-02.pem) · [Migracja](INTEGRACJA.md#konfiguracja-dla-produkcji)
 
 ## TERC dla punktu alarmowego
 

@@ -21,7 +21,7 @@ j_wartosc *stan_wczytaj(const char *sciezka, int *brak_pliku, char *blad, size_t
 /* Zapis atomowy: plik tymczasowy, fsync, rename, fsync katalogu. 0 = ok. */
 int stan_zapisz(const j_wartosc *stan, const char *sciezka, char *blad, size_t dl_bledu);
 
-/* Jeden plik należy do jednej krotki (środowisko, profil, słownik). */
+/* Jeden plik należy do jednego serwera i strumienia (środowisko, profil, słownik). */
 int stan_przypnij(j_wartosc *s, const konf_t *k, int nowy, char *blad, size_t dl);
 int stan_obsluzone(const j_wartosc *s, const char *id);
 /* Wspólny budżet wszystkich zakończonych prób, również po redukcji do samego ID. */

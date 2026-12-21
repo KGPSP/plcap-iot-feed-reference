@@ -34,7 +34,7 @@
 #include "wav.h"
 
 #define DANE "../odbiornik/dane_testowe"
-#define KLUCZ_PROD "../odbiornik/klucze/plcap-iot-soia-2026-02.pem"
+#define KLUCZ_ARCHIWALNY DANE "/plcap-iot-soia-2026-02.pem"
 
 static int n_asercji, n_bledow;
 static const char *biezacy_test;
@@ -171,6 +171,7 @@ static j_wartosc *komenda(opcje_komendy o) {
     j_ustaw(k, "commandSequence", j_nowa_liczba(1));
     if (o.zastepuje) j_dodaj(zast, j_nowy_tekst(o.zastepuje));
     j_ustaw(k, "replacesCommandIds", zast);
+    if (!strcmp(typ, "ALL_CLEAR")) j_ustaw_tekst(k, "announcedCommandId", "iot-start-A");
     j_ustaw_tekst(g, "valueName", o.nazwa_geokodu ? o.nazwa_geokodu : "PL-TERYT:TERC-GMI");
     j_ustaw_tekst(g, "value", o.terc ? o.terc : "2061011");
     j_dodaj(geo, g);
@@ -443,13 +444,47 @@ static void test_kanoniczny_zgodny_z_python(void) {
     }
 }
 
+static void test_alarm_gov_pl(void) {
+    const char *pliki[] = {DANE "/feed-0.1-alarm-gov-pl-2026-12-21.json", DANE "/feed-0.2-alarm-gov-pl-2026-12-21.json"};
+    konf_t k;
+    char blad[256];
+    int wynik = konf_wczytaj("konfiguracja.przyklad.json", &k, blad, sizeof blad);
+    SPRAWDZ(wynik == 0);
+    if (wynik) return;
+    for (int i = 0; i < 2; i++) {
+        if (i) {
+            strcpy(k.wersje_profilu[0], "0.2");
+            strcpy(k.wersje_slownika[0], "2026.2");
+        }
+        j_wartosc *f = wczytaj_json(pliki[i]);
+        int64_t teraz = 0, koniec = 0;
+        SPRAWDZ(czas_iso_parsuj(j_tekst(j_pole(f, "generatedAt")), &teraz) == 0);
+        SPRAWDZ(czas_iso_parsuj(j_tekst(j_pole(f, "feedExpiresAt")), &koniec) == 0);
+        j_wartosc *stan = stan_nowy(teraz);
+        ocena_t oc;
+        SPRAWDZ(ocen_feed(f, stan, &k, teraz, &oc));
+        SPRAWDZ(!oc.do_uruchomienia.n && j_pole(f, "eventWindow")->n_el == 8);
+        ocena_zwolnij(&oc);
+        SPRAWDZ(!ocen_feed(f, stan, &k, koniec, &oc));
+        SPRAWDZ_TEKST(oc.powod, "feed_wygasl");
+        ocena_zwolnij(&oc);
+        j_ustaw(f, "eventWindow", j_nowy(J_TABLICA));
+        SPRAWDZ(!ocen_feed(f, stan, &k, teraz, &oc));
+        SPRAWDZ_TEKST(oc.powod, "podpis_niepoprawny");
+        ocena_zwolnij(&oc);
+        j_zwolnij(f);
+        j_zwolnij(stan);
+    }
+    konf_zwolnij(&k);
+}
+
 static void test_podpis_iot_02(void) {
     char bl[160], powod[128], odcisk[65];
     size_t dl;
     char *pem = czytaj(DANE "/iot-feed-ed25519-demo.public.pem", &dl);
     kr_klucz *demo = kr_klucz_z_pem(pem, dl, bl, sizeof bl);
     free(pem);
-    pem = czytaj(KLUCZ_PROD, &dl);
+    pem = czytaj(KLUCZ_ARCHIWALNY, &dl);
     kr_klucz *prod = kr_klucz_z_pem(pem, dl, bl, sizeof bl);
     free(pem);
     kr_odcisk(prod, odcisk);
@@ -757,6 +792,7 @@ static void test_odbiornik_http_iot_06(void) {
     char *przed = czytaj(konf.plik_stanu, &dl1);
     tr.status = 304;
     SPRAWDZ(odb_jeden_cykl(&odb) == 30.0);
+    SPRAWDZ(odb.odczyt_ok);
     char *po = czytaj(konf.plik_stanu, &dl2);
     SPRAWDZ(dl1 == dl2 && memcmp(przed, po, dl1) == 0); /* 304 nie przedłuża ważności */
     free(przed);
@@ -764,6 +800,10 @@ static void test_odbiornik_http_iot_06(void) {
     zegar_testowy += S(120);
     odb_jeden_cykl(&odb);
     SPRAWDZ_TEKST(tr.ostatni_inm, ""); /* wygasła kopia: bez If-None-Match */
+    SPRAWDZ(!odb.odczyt_ok); /* 304 po bezwarunkowym GET nie potwierdza odczytu */
+    tr.status = 200;
+    odb_jeden_cykl(&odb);
+    SPRAWDZ(odb.odczyt_ok); /* udany odczyt zeruje serię błędów przed próbą 429/503 */
     tr.status = 429;
     tr.retry_after = "120";
     SPRAWDZ(odb_jeden_cykl(&odb) == 120.0);
@@ -830,12 +870,12 @@ static void test_konfiguracja(void) {
     struct {
         const char *pole, *wartosc, *oczekiwany;
     } p_[] = {{"terc", "[\"206101\"]", "nie jest kodem TERC"}, {"terc", "[\"PL\"]", "nie jest kodem TERC"},
-              {"serwer", "\"http://alarm.soia.info\"", "https://"}, {"tryby", "1", "nieznane pole"},
+              {"serwer", "\"http://alarm.gov.pl\"", "https://"}, {"tryby", "1", "nieznane pole"},
               {"okres_s", "300", "okres_s"}, {"okres_s", "30.5", "niecałkowita"},
               {"wyjscie", "{\"typ\":\"polecenie\"}", "wyjscie.typ"},
               {"wyjscie", "{\"typ\":\"audio\",\"pakiet\":\"m.json\",\"audio\":{\"backend\":\"oss\",\"urzadzenie\":\"x\"},\"ptt\":{\"typ\":\"brak\"}}", "backend"},
               {"wyjscie", "{\"typ\":\"audio\",\"pakiet\":\"m.json\",\"audio\":{\"backend\":\"alsa\",\"urzadzenie\":\"x\"},\"ptt\":{\"typ\":\"polecenie\",\"wlacz\":\"sh -c x\"}}", "wyjscie.ptt.wlacz"}};
-    const char *baza = "{\"serwer\":\"https://alarm.soia.info\",\"srodowisko\":\"production\",\"wersje_profilu\":[\"0.1\"],"
+    const char *baza = "{\"serwer\":\"https://alarm.gov.pl\",\"srodowisko\":\"production\",\"wersje_profilu\":[\"0.1\"],"
                        "\"wersje_slownika\":[\"2026.1\"],\"klasa_urzadzenia\":\"SIREN_CONTROLLER\",\"terc\":[\"2061011\"],"
                        "\"klucze\":[{\"kid\":\"k\",\"plik_pem\":\"klucz.pem\",\"odcisk_sha256\":\"%s\"}],\"plik_stanu\":\"s.json\"}";
     for (size_t i = 0; i < sizeof p_ / sizeof *p_; i++) {
@@ -858,7 +898,7 @@ static void test_konfiguracja(void) {
         if (w == 0 || !strstr(b, p_[i].oczekiwany)) fprintf(stderr, "  przypadek %zu: %s\n", i, b);
     }
     snprintf(tresc, sizeof tresc,
-             "{\"serwer\":\"https://alarm.soia.info\",\"srodowisko\":\"production\",\"wersje_profilu\":[\"0.1\"],"
+             "{\"serwer\":\"https://alarm.gov.pl\",\"srodowisko\":\"production\",\"wersje_profilu\":[\"0.1\"],"
              "\"wersje_slownika\":[\"2026.1\"],\"klasa_urzadzenia\":\"SIREN_CONTROLLER\",\"terc\":[\"2061011\"],"
              "\"klucze\":[{\"kid\":\"k\",\"plik_pem\":\"klucz.pem\",\"odcisk_sha256\":\"%064d\"}],\"plik_stanu\":\"s.json\"}", 0);
     zapisz(p, tresc, strlen(tresc));
@@ -866,8 +906,12 @@ static void test_konfiguracja(void) {
     konf_t przyklad;
     SPRAWDZ(konf_wczytaj("konfiguracja.przyklad.json", &przyklad, b, sizeof b) == 0);
     if (!b[0]) {
-        SPRAWDZ_TEKST(przyklad.klucze[0].odcisk, "cbdba8255dcef3885912d6b711a56d57463ecbece9cc6af00e0381dd19a7e014");
-        SPRAWDZ(strcmp(przyklad.audio.backend, "alsa") == 0 && przyklad.audio.kanaly_wyjscia == 2);
+        SPRAWDZ_TEKST(przyklad.klucze[0].odcisk, "60d70f1010bb4301a029c67db1e96d89772fff7d6c0a9464c6070dc2d0faa8eb");
+        SPRAWDZ_TEKST(przyklad.serwer, "https://alarm.gov.pl");
+        SPRAWDZ_TEKST(przyklad.klucze[0].kid, "plcap-iot-gov-2026-01");
+        SPRAWDZ_TEKST(przyklad.srodowisko, "production");
+        SPRAWDZ_TEKST(przyklad.wyjscie_typ, "symulacja");
+        SPRAWDZ(!przyklad.wykonanie && !konf_v02(&przyklad));
         konf_zwolnij(&przyklad);
     } else {
         fprintf(stderr, "  przykład: %s\n", b);
@@ -1296,6 +1340,7 @@ int main(void) {
         {"json", test_json},
         {"kanoniczny_zgodny_z_python", test_kanoniczny_zgodny_z_python},
         {"podpis_iot_02", test_podpis_iot_02},
+        {"alarm_gov_pl", test_alarm_gov_pl},
         {"terc_iot_04", test_terc_iot_04},
         {"czas", test_czas},
         {"profil_iot_kontrakt", test_profil_iot_kontrakt},

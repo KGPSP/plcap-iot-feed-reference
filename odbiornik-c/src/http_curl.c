@@ -19,6 +19,13 @@ void http_odp_zwolnij(http_odp_t *o) {
     memset(o, 0, sizeof *o);
 }
 
+int http_jest_json(const http_odp_t *r) {
+    const char *t = r->content_type;
+    size_t n = strcspn(t, ";");
+    while (n && (t[n - 1] == ' ' || t[n - 1] == '\t')) n--;
+    return n == 16 && strncasecmp(t, "application/json", 16) == 0;
+}
+
 typedef struct {
     j_bufor cialo;
     http_odp_t *odp;

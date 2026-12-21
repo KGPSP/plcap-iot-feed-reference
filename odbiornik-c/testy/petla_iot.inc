@@ -23,7 +23,6 @@ static int transport_petli(void *ctx, const char *url, const char *inm, int time
     if (proba->odwolanie) {
         cmd[n++] = komenda((opcje_komendy){.id="all-clear-1", .typ="ALL_CLEAR",
               .sygnal="SIREN_ALL_CLEAR_CONTINUOUS_3M", .terc=proba->terc_odwolania, .okno_s=300});
-        j_ustaw_tekst(cmd[n-1], "announcedCommandId", "iot-start-A");
     }
     if (proba->wspolna_partia) cmd[n++] = komenda((opcje_komendy){0});
     if (proba->drugi_start) cmd[n++] = komenda((opcje_komendy){.id="iot-start-B"});
