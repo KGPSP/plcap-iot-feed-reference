@@ -1,5 +1,67 @@
 # Weryfikacja odbiorników Python i C
 
+## Odbiór z alarm.gov.pl 21 grudnia 2026 r.
+
+**Oba programy odczytały poprawnie profile 0.1 i 0.2.** Próba dotyczy wersji `1.2.0`, kodu `b5188b9643b7f8c1e96c6c23c8d66bd67b6248d3`. Na produkcji użyto wyłącznie publicznych żądań GET, obserwacji i symulacji. W kopertach podczas diagnostyki było osiem zdarzeń w `eventWindow` i zero poleceń w `activeCommands`. Testy wykonania korzystały z lokalnego serwera demonstracyjnego.
+
+### Publiczny odczyt i trwałość stanu
+
+W [próbie produkcyjnej](testy/sprawdz_produkcje.py) na macOS ARM64 każda para klienta i profilu miała własną konfigurację, stan i blokadę. Polecenie `sprawdz` potwierdziło zgodność profilu i słownika, klasy, kodów, środowiska, czasu, klucza publicznego i podpisu Ed25519. Po inicjalizacji kolejny proces otworzył zapisany stan i pobrał nowszą kopię. W tabeli podano numery sekwencji odczytane z plików stanu w próbie około 22:11 UTC.
+
+| Klient | Profil i słownik | Po inicjalizacji | Po przerwie 30 s | ETag |
+|---|---|---:|---:|---|
+| Python | 0.1 / 2026.1 | 1797891045000 | 1797891085000 | zmieniony |
+| C | 0.1 / 2026.1 | 1797891050000 | 1797891085000 | zmieniony |
+| Python | 0.2 / 2026.2 | 1797891050000 | 1797891085000 | zmieniony |
+| C | 0.2 / 2026.2 | 1797891050000 | 1797891085000 | zmieniony |
+
+Dodatkowe żądanie z `If-None-Match` dla każdego profilu zwróciło HTTP 304 i zero bajtów treści. Oba profile miały w tej próbie numer `1797891085000` i różne ETag. Są to osobne strumienie. Dane do weryfikacji offline i źródła klucza opisuje [katalog źródeł](ZRODLA.md#alarmgovpl).
+
+Na maszynie wirtualnej Debian 13.7 ARM64 zainstalowano kolejno oba warianty usługi systemd, z osobnymi stanami dla profilu 0.1. Sprawdzono start na koncie `odbiornik`, zapis adresu do wcześniejszego stanu bez `serwer`, restart i zatrzymanie. Przed restartem i po nim odczytano odpowiednio `1797891045000` i `1797891075000` dla Pythona oraz `1797891115000` i `1797891170000` dla C. Obie usługi zapisywały dane podczas pracy w obserwacji.
+
+### Powtórzenie prób
+
+Zacznij w głównym katalogu. Zależności i tworzenie środowiska Python opisuje [pierwsze połączenie](README.md#pierwsze-połączenie-bez-sprzętu).
+
+```sh
+. .venv/bin/activate
+python3 -m unittest discover -s odbiornik -v
+make -C odbiornik-c test
+python3 testy/test_cli.py -v
+make -C odbiornik-c e2e
+make -C odbiornik-c e2e-180
+# Osobno, z dostępem do Internetu
+python3 testy/sprawdz_produkcje.py
+```
+
+| Co sprawdzono | Wynik |
+|---|---|
+| Python | 86 testów z `ODBIORNIK_TEST_ZYWY=1` na macOS ARM64 (Python 3.14.7) i Debianie 13.7 ARM64 (Python 3.13.5). Bez tej zmiennej pomijane są dwa testy sieciowe. |
+| C | 398 asercji i osobna próba inicjalizacji zakończone poprawnie w każdym wariancie. Na macOS użyto Clang, GCC 16 i Clang z ASan/UBSan, a na Debianie GCC 14 z `ALSA=1`. |
+| Wspólne testy CLI | Pięć prób na lokalnym HTTP, w tym odczyt gzip, 304, 429, 503, błędna data i podpis, zmieniony PEM przy tym samym `kid`, ochrona istniejącego PEM i odmowa użycia stanu z innego serwera. |
+| Krótka próba C | Jedna emisja do pliku, 16 000 ramek zgodnych z WAV na lewym kanale, cisza na prawym i prawidłowa sekwencja atrapy PTT. |
+| Pliki z publikacji PSP | Oba nagrania z [wykazu WAV](ZRODLA.md#wav-i-pochodzenie-pakietu) zgodne z manifestem. Wyjście ALSA `null` i zapis do pliku bez PTT przetworzyły po 1 440 000 ramek. Pliki PCM mają sumy SHA-256 zgodne z wynikami z 30 listopada. Czas rzeczywisty zmierzono oddzielnie na atrapach. |
+
+### Pełne cykle na lokalnych atrapach
+
+[Próba 180 s](testy/proba_180s.py) używa podpisanych kopert `demo`, dwóch różnych syntetycznych nagrań oraz atrap zapisujących momenty włączenia i wyłączenia. Dla każdej komendy zmierzono jedno uruchomienie i jedno zakończenie. W C porównano wszystkie 1 440 000 ramek z odpowiednim WAV. Czas na atrapie obejmuje także narzut programów i w C odstępy przed audio i po nim.
+
+| Wariant | macOS ARM64 | Debian ARM64 | Powtórki po restarcie |
+|---|---:|---:|---:|
+| Python START | 180,121 s | 180,062 s | 0 |
+| Python ALL_CLEAR | 180,149 s | 180,072 s | 0 |
+| C START | 180,345 s | 180,303 s | 0 |
+| C ALL_CLEAR | 180,379 s | 180,349 s | 0 |
+
+### Interpretacja wyniku
+
+- `sprawdz` z kodem 0 potwierdza diagnostykę chwili odczytu. Polecenie nie zmienia lokalnej historii.
+- `uruchom --raz` z kodem 0 potwierdza prawidłowy odczyt, także brak zmian dla ważnej kopii. Błąd pobrania lub odrzucony podpis daje wynik niezerowy. Wynik wykonania adaptera jest osobny. W C może pojawić się po zakończeniu procesu odbiornika.
+- Przy `nieznany_kid` porównaj lokalny PEM, odcisk i harmonogram rotacji z Operatorem. Przy błędzie zegara sprawdź czas UTC, synchronizację oraz `Date`. Po błędzie stanu zachowaj historię i sprawdź, czy serwer, profil i ścieżka są właściwe.
+- W celu dopuszczenia konkretnego urządzenia potwierdź odcisk niezależnym kanałem, uzgodnij TERC i pakiet sygnałów, a następnie przeprowadź [odbiór fizyczny](PROTOKOL-ODBIORU-SPRZETOWEGO.md). Nie mierzono rzeczywistych styków PTT, LINE OUT, zasięgu akustycznego ani sprzętowego ogranicznika. Nie potwierdzono publikowania produkcyjnych komend `ALL_CLEAR`.
+
+## Procedura odbioru na własnym stanowisku
+
 Wynik próby zapisz z datą, wersją klienta, konfiguracją środowiska i dowodem. Przy wyniku dotyczącym wyjścia wpisz miejsce pomiaru. Przykładami są plik PCM, wirtualne urządzenie ALSA, tester wejścia i rzeczywisty LINE OUT.
 
 ## Testy do odtworzenia
@@ -7,7 +69,7 @@ Wynik próby zapisz z datą, wersją klienta, konfiguracją środowiska i dowode
 | Próba | Oczekiwany wynik | Jak sprawdzić |
 |---|---|---|
 | Profil i połączenie | Właściwe środowisko, wersje, klucz, zegar i poprawny podpis | Polecenie `sprawdz` w obserwacji. W publicznym odczycie użyj bieżących metadanych. |
-| Podpis | Poprawna próbka przechodzi. Zmieniona treść, inny klucz i inny zakres podpisu są odrzucane | Złoty wektor i próbka z 17.11.2026. `TestPodpis` w Pythonie, `podpis_iot_02` w C. |
+| Podpis | Poprawna próbka przechodzi. Zmieniona treść, inny klucz i inny zakres podpisu są odrzucane | Wektory demo, koperty produkcyjne z 21.12.2026 i archiwalna próbka z 17.11.2026. `TestPodpis` w Pythonie, `podpis_iot_02` w C. |
 | Obszar i status | Własna gmina i obszar nadrzędny przechodzą. Obcy TERC, SIMC i `Exercise` są pomijane | Scenariusze `start`, `obcy-teren`, `simc`, `cwiczenie` oraz testy TERC. |
 | Czas | Oczekujący start czeka na świeżą kopię. Po terminie start jest pomijany | Sprawdź obie granice okna. Uwzględnij odpowiedź, która wygasła podczas transportu, oraz przygotowanie wyjścia trwające do końca okna. |
 | Anulowanie | Stan oczekujący przechodzi w `anulowana`. Rozpoczęty cykl zachowuje swój przebieg | Scenariusz `anulowanie`. Własny klient sprawdź także z anulowaniem i startem w tej samej kopii. |
