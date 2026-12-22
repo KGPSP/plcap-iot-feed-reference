@@ -9,3 +9,6 @@ lab/
 stan*.json
 stan*.json.*
 stan*.lock
+
+# Lokalne archiwa do przekazania wykonawcom
+/dist/

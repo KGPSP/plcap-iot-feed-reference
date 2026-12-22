@@ -3,7 +3,7 @@ Testy odbiornika IoT Feed (wariant A). Uruchomienie:
 
     python3 -m unittest -v test_odbiornik_iot_feed.py
 
-Test z żywym serwerem alarm.soia.info (tylko odczyt GET) włącza zmienna środowiskowa:
+Test z żywym serwerem alarm.gov.pl (tylko odczyt GET) włącza zmienna środowiskowa:
 
     ODBIORNIK_TEST_ZYWY=1 python3 -m unittest -v test_odbiornik_iot_feed.py
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import email.utils
+import gzip
 import io
 import json
 import logging
@@ -207,10 +208,40 @@ class TestPodpis(unittest.TestCase):
     def test_golden_vector_cap_alert_przechodzi(self):
         self.assertEqual(o.sprawdz_podpis(self.wektor, self.klucze), (True, "ok"))
 
-    def test_probka_produkcyjna_alarm_soia_2026_11_17_przechodzi(self):
+    def test_jednoznaczny_json_i_pelny_strumien_gzip(self):
+        with self.assertRaises(ValueError):
+            o.wczytaj_json(b'{"signature":{"kid":"1","kid":"2"}}')
+        dane = gzip.compress(b'{"sequence":1}')
+        self.assertEqual(o._rozpakuj(dane, "gzip"), b'{"sequence":1}')
+        for bledne in (dane[:-2], dane + dane, b"blad"):
+            with self.assertRaises(o.BladSieci):
+                o._rozpakuj(bledne, "gzip")
+
+    def test_probki_produkcyjne_alarm_gov_pl_2026_12_21(self):
+        konf = o.wczytaj_konfiguracje(TU / "konfiguracja.przyklad.json")
+        zestaw = o.wczytaj_json((DANE / "public-key-alarm-gov-pl-2026-12-21.json").read_bytes())
+        self.assertEqual(zestaw["current"]["kid"], konf.klucze[0].kid)
+        self.assertEqual(o._odcisk_wpisu(zestaw["current"]), konf.klucze[0].odcisk)
+        for profil, slownik in o.SLOWNIKI.items():
+            with self.subTest(profil=profil):
+                konf.profil_iot = profil
+                konf.wersje_profilu = [profil]
+                konf.wersje_slownika = [slownik]
+                feed = o.wczytaj_json((DANE / f"feed-{profil}-alarm-gov-pl-2026-12-21.json").read_bytes())
+                teraz = o.czas_iso(feed["generatedAt"])
+                ocena = o.ocen_feed(feed, o.Stan(), konf, teraz)
+                self.assertTrue(ocena.przyjety, ocena.powod)
+                self.assertEqual(len(feed["eventWindow"]), 8)
+                self.assertFalse(ocena.do_uruchomienia)
+                koniec = o.czas_iso(feed["feedExpiresAt"])
+                self.assertEqual(o.ocen_feed(feed, o.Stan(), konf, koniec).powod, "feed_wygasl")
+                feed["eventWindow"].clear()
+                self.assertEqual(o.ocen_feed(feed, o.Stan(), konf, teraz).powod, "podpis_niepoprawny")
+
+    def test_probka_archiwalna_alarm_soia_2026_11_17_przechodzi(self):
         feed = json.loads((DANE / "feed-alarm-soia-2026-11-17.json").read_text())
         zestaw = json.loads((DANE / "public-key-alarm-soia-2026-11-17.json").read_text())
-        klucz = o.wczytaj_klucz_pem((TU / "klucze" / "plcap-iot-soia-2026-02.pem").read_bytes())
+        klucz = o.wczytaj_klucz_pem((DANE / "plcap-iot-soia-2026-02.pem").read_bytes())
         self.assertEqual(o.odcisk_klucza(klucz), zestaw["current"]["fingerprintSha256"])
         self.assertEqual(o.odcisk_klucza(klucz), "cbdba8255dcef3885912d6b711a56d57463ecbece9cc6af00e0381dd19a7e014")
         self.assertEqual(o.sprawdz_podpis(feed, {"plcap-iot-soia-2026-02": klucz}), (True, "ok"))
@@ -563,10 +594,12 @@ class TestOdbiornik(PodstawaTestu):
         przed = self.srod.konf.plik_stanu.read_bytes()
         odb.transport = Transport(lambda n: Srodowisko.odpowiedz(status=304, etag=None))
         self.assertEqual(odb.jeden_cykl(), 30)
+        self.assertTrue(odb.odczyt_ok)
         self.assertEqual(self.srod.konf.plik_stanu.read_bytes(), przed)  # 304 nie przedłuża ważności
         self.zegar.przesun(120)  # zapisana kopia wygasła
         odb.jeden_cykl()
         self.assertNotIn("If-None-Match", odb.transport.zadania[-1][1])
+        self.assertFalse(odb.odczyt_ok)
 
     def test_429_honoruje_retry_after_iot_conf_004(self):
         odb = self.odbiornik(self.zegar, Transport(lambda n: Srodowisko.odpowiedz(
@@ -659,9 +692,9 @@ class TestKonfiguracja(unittest.TestCase):
         self.assertIn("Ed25519", self.blad(klucze=[{"kid": "ec", "plik_pem": "ec.pem", "odcisk_sha256": "0" * 64}]))
 
     def test_tylko_https_poza_stanowiskiem_testowym(self):
-        self.blad(serwer="http://alarm.soia.info")
+        self.blad(serwer="http://alarm.gov.pl")
         self.blad(serwer="http://127.0.0.1:8080")
-        self.blad(serwer="https://alarm.soia.info/api/v1/iot/feed")
+        self.blad(serwer="https://alarm.gov.pl/api/v1/iot/feed")
         self.srod.dane.update(serwer="http://127.0.0.1:8080", dopusc_http_lokalny=True)
         self.srod.zapisz_konfiguracje()
         self.assertEqual(o.wczytaj_konfiguracje(self.srod.plik).serwer, "http://127.0.0.1:8080")
@@ -681,8 +714,11 @@ class TestKonfiguracja(unittest.TestCase):
     def test_konfiguracja_przykladowa_jest_poprawna(self):
         konf = o.wczytaj_konfiguracje(TU / "konfiguracja.przyklad.json")
         self.assertEqual((konf.serwer, konf.srodowisko, konf.terc, konf.tryb),
-                         ("https://alarm.soia.info", "production", ["2061011"], "obserwacja"))
-        self.assertEqual(konf.klucze[0].odcisk, "cbdba8255dcef3885912d6b711a56d57463ecbece9cc6af00e0381dd19a7e014")
+                         ("https://alarm.gov.pl", "production", ["2061011"], "obserwacja"))
+        self.assertEqual(konf.wyjscie, {"typ": "symulacja"})
+        self.assertEqual(konf.profil_iot, "0.1")
+        self.assertEqual(konf.klucze[0].kid, "plcap-iot-gov-2026-01")
+        self.assertEqual(konf.klucze[0].odcisk, "60d70f1010bb4301a029c67db1e96d89772fff7d6c0a9464c6070dc2d0faa8eb")
 
 
 class TestInicjalizacja(PodstawaTestu):
@@ -701,11 +737,13 @@ class TestInicjalizacja(PodstawaTestu):
     def test_ponowna_inicjalizacja_nie_obniza_sekwencji(self):
         zegar = Zegar(T0)
         o.zapisz_stan(o.Stan(ostatnia_sekwencja=10 ** 15, utworzono="x"), self.srod.konf.plik_stanu)
-        with contextlib.redirect_stdout(io.StringIO()):
+        przed = self.srod.konf.plik_stanu.read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(o.polecenie_inicjalizuj(
-                self.srod.konf, True, self.srod.serwer_feedu(zegar, lambda t: []), zegar), 0)
+                self.srod.konf, True, self.srod.serwer_feedu(zegar, lambda t: []), zegar), 1)
         self.assertEqual(self.srod.stan().ostatnia_sekwencja, 10 ** 15)
-        self.assertEqual(len(list(self.srod.katalog.glob("stan.json.bak-*"))), 1)
+        self.assertEqual(self.srod.konf.plik_stanu.read_bytes(), przed)
+        self.assertFalse(list(self.srod.katalog.glob("stan.json.bak-*")))
 
 
 # ---------------------------------------------------------------------------
@@ -811,7 +849,18 @@ class TestProfil02(unittest.TestCase):
                           timer_factory=TimerReczny, wyjscie=self.wyj)
 
     def odwolanie(self, cid="odwolanie", **kwargs):
-        return komenda(cid, typ="ALL_CLEAR", sygnal=o.SYGNAL_ODWOLANIA, okno_s=300, **kwargs)
+        return dict(komenda(cid, typ="ALL_CLEAR", sygnal=o.SYGNAL_ODWOLANIA, okno_s=300, **kwargs),
+                    announcedCommandId="iot-start-A")
+
+    def test_relacja_odwolania_jest_wymagana_tylko_dla_all_clear(self):
+        brak = self.odwolanie()
+        del brak["announcedCommandId"]
+        for bledna in (brak, dict(brak, announcedCommandId=""), self.odwolanie(zastepuje=["iot-start-A"]),
+                       dict(komenda("inny"), announcedCommandId="iot-start-A")):
+            with self.subTest(bledna=bledna):
+                self.publikuj([komenda(), bledna], 1)
+                self.assertEqual(self.srod.stan().ostatnia_sekwencja, 0)
+                self.assertEqual(self.wyj.starty, [])
 
     def publikuj(self, lista, seq, **kwargs):
         feed = self.srod.feed(self.zegar(), lista, wersja_profilu="0.2", wersja_slownika="2026.2",
@@ -1046,7 +1095,8 @@ class TestPoprawkiReferencji(PodstawaTestu):
         self.assertFalse(wyj.starty)
 
     def test_niezgodny_odcisk_nie_zapisuje_klucza(self):
-        dane = {"current": {"kid": "test-pem", "publicKeyPem": lab.pem_publiczny(self.srod.klucz),
+        dane = {"environment": "demo", "alg": "Ed25519", "previous": [],
+                "current": {"kid": "test-pem", "publicKeyPem": lab.pem_publiczny(self.srod.klucz),
                             "fingerprintSha256": "0" * 64}}
         folder = self.srod.katalog / "klucze"
         transport = Transport(lambda _: self.srod.odpowiedz(dane))
@@ -1135,7 +1185,7 @@ class TestPoprawkiReferencji(PodstawaTestu):
 
 @unittest.skipUnless(os.environ.get("ODBIORNIK_TEST_ZYWY") == "1", "ustaw ODBIORNIK_TEST_ZYWY=1 (sieć)")
 class TestZywySerwer(unittest.TestCase):
-    """IOT-01 na żywym alarm.soia.info - wyłącznie odczyt GET, bez stanu i bez wyjść."""
+    """IOT-01 na żywym alarm.gov.pl - wyłącznie odczyt GET, bez stanu i bez wyjść."""
 
     def test_sprawdz_z_konfiguracja_przykladowa(self):
         konf = o.wczytaj_konfiguracje(TU / "konfiguracja.przyklad.json")
@@ -1146,8 +1196,8 @@ class TestZywySerwer(unittest.TestCase):
 
     def test_klucz(self):
         with contextlib.redirect_stdout(io.StringIO()) as wyjscie:
-            self.assertEqual(o.polecenie_klucz("https://alarm.soia.info", None), 0)
-        self.assertIn("plcap-iot-soia-2026-02", wyjscie.getvalue())
+            self.assertEqual(o.polecenie_klucz("https://alarm.gov.pl", None), 0)
+        self.assertIn("plcap-iot-gov-2026-01", wyjscie.getvalue())
 
 
 if __name__ == "__main__":

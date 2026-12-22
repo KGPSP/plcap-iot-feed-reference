@@ -4,7 +4,7 @@
 
 #include <stddef.h>
 
-#define WERSJA_ODBIORNIKA "1.1.0"
+#define WERSJA_ODBIORNIKA "1.2.0"
 #define HTTP_MAKS_ODPOWIEDZ (2 * 1024 * 1024)
 
 typedef struct {
@@ -21,6 +21,7 @@ typedef struct {
 int http_pobierz(void *ctx, const char *url, const char *if_none_match, int timeout_s, http_odp_t *odp, char *blad,
                  size_t dl_bledu);
 void http_odp_zwolnij(http_odp_t *o);
+int http_jest_json(const http_odp_t *r);
 int http_globalny_start(void);
 
 #endif

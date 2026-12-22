@@ -56,7 +56,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 # Przewodnik integracji i źródła danych są w ../INTEGRACJA.md i ../ZRODLA.md.
 # Metadane Operatora podają wspierany kontrakt dla dystrybucji poleceń PL-CAP-DIST-IOT.
-WERSJA = "1.1.0"
+WERSJA = "1.2.0"
 PROFIL = "PL-CAP-DIST-IOT"
 ZAKRES_PODPISU = ["feed-without-signature"]
 START = "START"
@@ -165,8 +165,16 @@ def _odrzuc_stala(nazwa: str) -> Any:
     raise ValueError(f"niedozwolona wartość JSON: {nazwa}")
 
 
+def _unikalne_pola(pary: list) -> dict:
+    wynik = dict(pary)
+    if len(wynik) != len(pary):
+        raise ValueError("powtórzona nazwa pola JSON")
+    return wynik
+
+
 def wczytaj_json(dane: bytes) -> Any:
-    return json.loads(dane.decode("utf-8"), parse_constant=_odrzuc_stala)
+    return json.loads(dane.decode("utf-8"), parse_constant=_odrzuc_stala,
+                      object_pairs_hook=_unikalne_pola)
 
 
 def kanoniczny_json(wartosc: Any) -> bytes:
@@ -321,8 +329,8 @@ _HOSTY_LOKALNE = {"127.0.0.1", "localhost", "::1"}
 def sprawdz_adres_serwera(serwer: str, dopusc_http_lokalny: bool) -> str:
     serwer = serwer.strip().rstrip("/")
     czesci = urllib.parse.urlsplit(serwer)
-    if czesci.path or czesci.query or czesci.fragment or not czesci.hostname:
-        raise BladKonfiguracji("serwer: podaj sam adres, np. https://alarm.soia.info")
+    if czesci.path or czesci.query or czesci.fragment or not czesci.hostname or czesci.username is not None:
+        raise BladKonfiguracji("serwer: podaj sam adres, np. https://alarm.gov.pl")
     if czesci.scheme == "https":
         return serwer
     if czesci.scheme == "http" and dopusc_http_lokalny and czesci.hostname in _HOSTY_LOKALNE:
@@ -348,9 +356,9 @@ def _liczba(dane: dict, nazwa: str, domyslna: float, od: float, do: float) -> fl
 def _data_waznosci(wartosc: Any) -> Optional[datetime]:
     if wartosc is None:
         return None
-    if isinstance(wartosc, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", wartosc):
-        return datetime.strptime(wartosc, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     try:
+        if isinstance(wartosc, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", wartosc):
+            return datetime.strptime(wartosc, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         return czas_iso(wartosc)
     except ValueError:
         raise BladKonfiguracji(f"wazny_do: niepoprawna data {wartosc!r}") from None
@@ -419,7 +427,7 @@ def _wczytaj_wyjscie(dane: Any, profil: str) -> Dict[str, Any]:
 
 def wczytaj_konfiguracje(sciezka: Path) -> Konfiguracja:
     try:
-        dane = json.loads(sciezka.read_text(encoding="utf-8"))
+        dane = wczytaj_json(sciezka.read_bytes())
     except (OSError, ValueError) as blad:
         raise BladKonfiguracji(f"nie można odczytać konfiguracji {sciezka}: {blad}") from None
     if not isinstance(dane, dict):
@@ -506,6 +514,7 @@ class Stan:
 
     strumien: Optional[str] = None
     tombstones: set = field(default_factory=set)
+    serwer: Optional[str] = None
 
     def przypisz_strumien(self, konf: Konfiguracja) -> None:
         # Starszy plik pochodzi wyłącznie z klienta 0.1.
@@ -513,6 +522,10 @@ class Stan:
             self.strumien = konf.strumien
         if self.strumien != konf.strumien:
             raise BladStanu("plik stanu należy do innego strumienia; zainicjalizuj osobny plik")
+        # Różne instalacje mogą publikować to samo environment i wersje profilu.
+        if self.serwer is not None and self.serwer != konf.serwer:
+            raise BladStanu("plik stanu należy do innego serwera; zainicjalizuj osobny plik")
+        self.serwer = konf.serwer
 
     def obsluzona(self, cid: str) -> bool:
         return cid in self.komendy or cid in self.tombstones
@@ -524,6 +537,7 @@ class Stan:
             "wersja_stanu": self.WERSJA_STANU if self.strumien else 1,
             "utworzono": self.utworzono,
             **({"strumien": self.strumien, "tombstones": sorted(self.tombstones)} if self.strumien else {}),
+            **({"serwer": self.serwer} if self.serwer else {}),
             "ostatnia_sekwencja": self.ostatnia_sekwencja,
             "ostatni_etag": self.ostatni_etag,
             "feed_wygasa": self.feed_wygasa,
@@ -543,7 +557,9 @@ class Stan:
             if (not isinstance(dane.get("strumien"), str)
                     or any(k not in dane for k in ("tombstones", "komendy", "oczekujace", "obserwacje"))):
                 raise BladStanu("niekompletny stan strumienia")
-        elif "strumien" in dane or "tombstones" in dane:
+            if "serwer" in dane and (not isinstance(dane["serwer"], str) or not dane["serwer"]):
+                raise BladStanu("niepoprawny serwer w pliku stanu")
+        elif "strumien" in dane or "tombstones" in dane or "serwer" in dane:
             raise BladStanu("niepoprawna tożsamość w historycznym stanie 0.1")
         slowniki = {n: dane.get(n) for n in ("komendy", "oczekujace", "obserwacje")}
         if not all(isinstance(s, dict) for s in slowniki.values()):
@@ -554,7 +570,7 @@ class Stan:
         if not all(isinstance(r, dict) for d in slowniki.values() for r in d.values()):
             raise BladStanu("uszkodzony rekord historii komend")
         return cls(
-            strumien=dane.get("strumien"), tombstones=set(ids),
+            strumien=dane.get("strumien"), tombstones=set(ids), serwer=dane.get("serwer"),
             ostatnia_sekwencja=sekwencja,
             ostatni_etag=dane.get("ostatni_etag"),
             feed_wygasa=dane.get("feed_wygasa"),
@@ -585,7 +601,7 @@ def wczytaj_stan(sciezka: Path) -> Stan:
             "poleceniem 'inicjalizuj'. Utraty stanu nie traktuje się jak pierwszej instalacji."
         )
     try:
-        return Stan.z_json(json.loads(sciezka.read_text(encoding="utf-8")))
+        return Stan.z_json(wczytaj_json(sciezka.read_bytes()))
     except (OSError, ValueError) as blad:
         raise BladStanu(f"plik stanu {sciezka} nieczytelny ({blad}) - odtworzenie wymaga decyzji obsługi") from None
 
@@ -711,6 +727,12 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
                 return Ocena(False, "command-window-invalid")
             if cmd.get("commandType") == ALL_CLEAR and do - od != timedelta(seconds=300):
                 return Ocena(False, "all-clear-window")
+            if cmd.get("commandType") == ALL_CLEAR:
+                powiazanie = cmd.get("announcedCommandId")
+                if not isinstance(powiazanie, str) or not powiazanie or cmd.get("replacesCommandIds") != []:
+                    return Ocena(False, "all-clear-reference")
+            elif "announcedCommandId" in cmd:
+                return Ocena(False, "unexpected-announced-command-id")
 
     # Dopiero po pełnej weryfikacji: kwalifikacja komend.
     ocena = Ocena(True, "ok", zachowaj_do=_horyzont_retencji(feed))
@@ -735,6 +757,13 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         para = (str(komenda["commandType"]), str(komenda["signalCode"]))
         if para not in PARY_KOMEND and not (konf.profil_iot == "0.2" and para == (ALL_CLEAR, SYGNAL_ODWOLANIA)):
             return f"nieznana_para:{komenda['commandType']}/{komenda['signalCode']}"
+        if ((komenda["commandType"] == START and komenda["capMsgType"] not in ("Alert", "Update"))
+                or (komenda["commandType"] == CANCEL_PENDING and komenda["capMsgType"] != "Cancel")):
+            return f"capMsgType:{komenda['capMsgType']}"
+        if komenda["capStatus"] != "Actual":
+            return f"capStatus:{komenda['capStatus']}"
+        if komenda["state"] != "Published":
+            return f"state:{komenda['state']}"
         try:
             _okno(komenda)
         except ValueError:
@@ -753,9 +782,6 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         powod = podstawa(komenda)
         if powod:
             pomin(komenda, powod)
-            continue
-        if komenda["capStatus"] != "Actual":
-            pomin(komenda, f"capStatus:{komenda['capStatus']}")
             continue
         poczatek, koniec = _okno(komenda)
         if teraz < poczatek or teraz > koniec:
@@ -781,12 +807,6 @@ def ocen_feed(feed: Any, stan: Stan, konf: Konfiguracja, teraz: datetime) -> Oce
         powod = podstawa(komenda)
         if powod:
             pomin(komenda, powod)
-            continue
-        if komenda["capStatus"] != "Actual":
-            pomin(komenda, f"capStatus:{komenda['capStatus']}")
-            continue
-        if komenda["state"] != "Published":
-            pomin(komenda, f"state:{komenda['state']}")
             continue
         poczatek, koniec = _okno(komenda)
         if teraz < poczatek:
@@ -995,9 +1015,14 @@ def _rozpakuj(cialo: bytes, kodowanie: str) -> bytes:
         return cialo
     if kodowanie == "gzip":
         dekompresor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        wynik = dekompresor.decompress(cialo, MAKS_ODPOWIEDZ + 1)
+        try:
+            wynik = dekompresor.decompress(cialo, MAKS_ODPOWIEDZ + 1)
+        except zlib.error as blad:
+            raise BladSieci(f"niepoprawny gzip: {blad}") from None
         if len(wynik) > MAKS_ODPOWIEDZ or dekompresor.unconsumed_tail:
             raise BladSieci("odpowiedź po rozpakowaniu przekracza limit")
+        if not dekompresor.eof or dekompresor.unused_data:
+            raise BladSieci("niepełna albo złożona odpowiedź gzip")
         return wynik
     raise BladSieci(f"nieobsługiwane kodowanie odpowiedzi: {kodowanie}")
 
@@ -1017,7 +1042,9 @@ def pobierz(url: str, naglowki: Dict[str, str], timeout: float) -> Odpowiedz:
     if len(cialo) > MAKS_ODPOWIEDZ:
         raise BladSieci("odpowiedź przekracza limit rozmiaru")
     naglowki_odp = {k.lower(): v for k, v in (hdr.items() if hdr else [])}
-    return Odpowiedz(status, naglowki_odp, _rozpakuj(cialo, naglowki_odp.get("content-encoding", "")))
+    # 304 nie ma treści, ale może zawierać nagłówek kodowania reprezentacji 200.
+    return Odpowiedz(status, naglowki_odp,
+                     _rozpakuj(cialo, naglowki_odp.get("content-encoding", "")) if status == 200 else b"")
 
 
 def naglowki_zadania(etag: Optional[str] = None) -> Dict[str, str]:
@@ -1043,9 +1070,9 @@ def rozjazd_zegara(odpowiedz: Odpowiedz, teraz: datetime) -> Optional[float]:
     """Różnica zegara lokalnego i nagłówka Date serwera w sekundach (None, gdy brak)."""
     try:
         data = email.utils.parsedate_to_datetime(odpowiedz.naglowki["date"])
+        return (teraz - data).total_seconds()
     except (KeyError, TypeError, ValueError):
         return None
-    return (teraz - data).total_seconds()
 
 
 def _jest_json(odpowiedz: Odpowiedz) -> bool:
@@ -1073,6 +1100,7 @@ class Odbiornik:
         self._sekwencja_partii = 0
         self._awaria_stanu = False
         self._nie_pytaj_przed = 0.0
+        self.odczyt_ok = False  # wynik odczytu dla --raz, niezależny od wyniku adaptera
         if konf.tryb == "wykonanie":
             wyjscie = wyjscie if wyjscie is not None else zbuduj_wyjscie(konf.wyjscie)
         else:
@@ -1131,19 +1159,23 @@ class Odbiornik:
     # -- jeden cykl -----------------------------------------------------------
     def jeden_cykl(self) -> float:
         """Pobiera i przetwarza feed raz. Zwraca czas do następnego pobrania [s]."""
+        self.odczyt_ok = False
         if self._awaria_stanu:
             raise BladStanu("nie potwierdzono zapisu stanu; wykonanie zablokowane")
         teraz = self.teraz()
         etag = None
+        termin_kopii = teraz
         if self._odroczona_kopia:
             poprzedni_feed, odroczony_etag = self._odroczona_kopia
-            if teraz < czas_iso(poprzedni_feed["feedExpiresAt"]):
+            termin_kopii = czas_iso(poprzedni_feed["feedExpiresAt"])
+            if teraz < termin_kopii:
                 etag = odroczony_etag
             else:
                 log.warning("zdarzenie=BEZ_EMISJI powod=odroczona_kopia_wygasla")
                 self._odroczona_kopia = None
         elif self.stan.ostatni_etag and self.stan.feed_wygasa:
-            if teraz < czas_iso(self.stan.feed_wygasa):
+            termin_kopii = czas_iso(self.stan.feed_wygasa)
+            if teraz < termin_kopii:
                 etag = self.stan.ostatni_etag
         try:
             odp = self.transport(self.konf.adres(SCIEZKA_FEED), naglowki_zadania(etag), self.konf.timeout_s)
@@ -1153,6 +1185,10 @@ class Odbiornik:
 
         teraz = self.teraz()
         if odp.status == 304:
+            if not etag or teraz >= termin_kopii:
+                return self._awaria("http_304", "brak ważnej kopii dla odpowiedzi warunkowej")
+            self.odczyt_ok = True
+            log.debug("zdarzenie=HTTP_304 bez nowej treści")
             self._bledy = 0
             # Lokalny zegar wznawia oczekującą kopertę niezależnie od odpowiedzi 304.
             return self.konf.okres_s
@@ -1179,9 +1215,10 @@ class Odbiornik:
             return self._awaria("nie_json", f"Content-Type={odp.naglowki.get('content-type')} (strona logowania? proxy?)")
 
         rozjazd = rozjazd_zegara(odp, teraz)
-        if rozjazd is not None and abs(rozjazd) > self.konf.max_rozjazd_zegara_s:
-            self._odroczona_kopia = None
-            log.error("zdarzenie=ZEGAR_NIEWIARYGODNY rozjazd=%.0f s - nowe wykonania zablokowane, sprawdź NTP", rozjazd)
+        if ((rozjazd is None and self.konf.srodowisko == "production")
+                or (rozjazd is not None and abs(rozjazd) > self.konf.max_rozjazd_zegara_s)):
+            self._porzuc_odroczone()
+            log.error("zdarzenie=ZEGAR_NIEWIARYGODNY rozjazd=%s s - sprawdź Date i NTP", rozjazd)
             return self.konf.okres_s
 
         try:
@@ -1201,7 +1238,8 @@ class Odbiornik:
             self._bledy = 0
             if not ocena.przyjety:
                 self._odroczona_kopia = None
-                poziom = logging.DEBUG if ocena.powod == "kopia_bez_zmian" else logging.WARNING
+                self.odczyt_ok = ocena.powod == "kopia_bez_zmian"
+                poziom = logging.DEBUG if self.odczyt_ok else logging.WARNING
                 log.log(poziom, "zdarzenie=FEED_ODRZUCONY powod=%s sekwencja=%s", ocena.powod,
                         feed.get("sequence") if isinstance(feed, dict) else "?")
                 return
@@ -1213,6 +1251,7 @@ class Odbiornik:
             self._odroczona_kopia = None
             self._potwierdz_partie(feed, ocena)
             self._zastosuj(ocena, feed, etag)
+            self.odczyt_ok = self.stan.ostatnia_sekwencja == feed["sequence"] or self._odroczona_kopia is not None
 
     def _awaria(self, powod: str, opis: str) -> float:
         indeks = min(self._bledy, len(ODSTEPY_AWARYJNE_S) - 1)
@@ -1422,37 +1461,52 @@ def _pobierz_json(url: str, timeout: float, transport=pobierz) -> Tuple[Odpowied
     odp = transport(url, naglowki_zadania(), timeout)
     if odp.status != 200 or not _jest_json(odp):
         raise BladSieci(f"{url}: HTTP {odp.status}, Content-Type={odp.naglowki.get('content-type')}")
-    return odp, wczytaj_json(odp.cialo)
+    dane = wczytaj_json(odp.cialo)
+    if not isinstance(dane, dict):
+        raise BladSieci(f"{url}: oczekiwano obiektu JSON")
+    return odp, dane
+
+
+def _metadane_kluczy(dane: dict) -> bool:
+    return (dane.get("alg") == "Ed25519" and dane.get("environment") in ("production", "demo")
+            and isinstance(dane.get("current"), dict) and isinstance(dane.get("previous"), list))
+
+
+def _odcisk_wpisu(wpis: dict) -> str:
+    pem = wpis.get("publicKeyPem")
+    if not isinstance(pem, str):
+        raise ValueError("brak publicKeyPem")
+    return odcisk_klucza(wczytaj_klucz_pem(pem.encode("ascii")))
 
 
 def polecenie_klucz(serwer: str, zapisz_do: Optional[Path], transport=pobierz,
                     teraz: Callable[[], datetime] = teraz_utc) -> int:
     _, dane = _pobierz_json(serwer + SCIEZKA_KLUCZ, 10, transport)
     print(f"Serwer: {serwer}  środowisko: {dane.get('environment')}  algorytm: {dane.get('alg')}")
-    wpisy = [("bieżący", dane.get("current"))] + [("poprzedni", w) for w in dane.get("previous") or []]
+    if not _metadane_kluczy(dane):
+        print("Niepoprawne metadane zestawu kluczy")
+        return 1
+    wpisy = [("bieżący", dane["current"])] + [("poprzedni", w) for w in dane["previous"]]
     kod = 0
     for rola, wpis in wpisy:
-        if not isinstance(wpis, dict):
+        if not isinstance(wpis, dict) or not isinstance(wpis.get("kid"), str) or not wpis["kid"]:
+            print(f"  [{rola}] brak kid")
+            kod = 1
             continue
         try:
-            klucz = wczytaj_klucz_pem(wpis["publicKeyPem"].encode("ascii"))
-            odcisk = odcisk_klucza(klucz)
-        except (KeyError, ValueError, AttributeError) as blad:
+            odcisk = _odcisk_wpisu(wpis)
+            termin = _data_waznosci(wpis.get("retiresAt"))
+        except (ValueError, BladKonfiguracji) as blad:
             print(f"  [{rola}] {wpis.get('kid')}: materiał nieczytelny ({blad})")
             kod = 1
             continue
         zgodny = odcisk == str(wpis.get("fingerprintSha256", "")).lower()
-        wycofany = False
-        if wpis.get("retiresAt"):
-            try:
-                wycofany = _data_waznosci(wpis["retiresAt"]) <= teraz()
-            except BladKonfiguracji:
-                pass
+        wycofany = termin is not None and termin <= teraz()
         print(f"  [{rola}] kid={wpis.get('kid')} aktywowany={wpis.get('activatedAt')} "
               f"wycofanie={wpis.get('retiresAt') or '-'}{'  (WYCOFANY - nie dodawać)' if wycofany else ''}")
         print(f"      odcisk SHA-256 SPKI DER: {odcisk} "
               f"({'zgodny z deklarowanym' if zgodny else 'NIEZGODNY z deklarowanym'})")
-        if not zgodny:
+        if not zgodny or (wycofany and rola == "bieżący"):
             kod = 1
         if zapisz_do and zgodny and not wycofany:
             kid = wpis.get("kid")
@@ -1477,6 +1531,16 @@ def polecenie_klucz(serwer: str, zapisz_do: Optional[Path], transport=pobierz,
     return kod
 
 
+def _zgodny_slownik(dane: dict, konf: Konfiguracja) -> bool:
+    klasy = dane.get("deviceClasses")
+    kody = dane.get("signalCodes")
+    wymagane = {kod for _, kod in PARY_KOMEND}
+    if konf.profil_iot == "0.2":
+        wymagane.add(SYGNAL_ODWOLANIA)
+    return (isinstance(klasy, list) and konf.klasa_urzadzenia in klasy
+            and isinstance(kody, list) and all(kod in kody for kod in wymagane))
+
+
 def polecenie_sprawdz(konf: Konfiguracja, transport=pobierz, teraz: Callable[[], datetime] = teraz_utc) -> int:
     wyniki: List[bool] = []
 
@@ -1484,20 +1548,29 @@ def polecenie_sprawdz(konf: Konfiguracja, transport=pobierz, teraz: Callable[[],
         wyniki.append(ok)
         print(("[ OK ] " if ok else "[BŁĄD] ") + opis)
 
+    print(f"Źródło: {konf.adres(SCIEZKA_FEED)}  środowisko: {konf.srodowisko}")
     try:
         _, profil = _pobierz_json(konf.adres(SCIEZKA_PROFIL), konf.timeout_s, transport)
-        wynik(profil.get("profile") == PROFIL and profil.get("profileVersion") in konf.wersje_profilu,
-              f"profil {profil.get('profile')} {profil.get('profileVersion')} (akceptowane: {konf.wersje_profilu})")
-        wynik(konf.klasa_urzadzenia in (profil.get("deviceClasses") or []),
-              f"klasa {konf.klasa_urzadzenia} w profilu: {profil.get('deviceClasses')}")
+        wynik(profil.get("profile") == PROFIL and profil.get("profileVersion") in konf.wersje_profilu
+              and profil.get("direction") == "one-way" and profil.get("readOnly") is True
+              and profil.get("executionProof") == "not-provided-by-feed" and _zgodny_slownik(profil, konf),
+              f"profil {profil.get('profile')} {profil.get('profileVersion')}, odczyt jednokierunkowy, klasa i sygnały")
         _, slowniki = _pobierz_json(konf.adres(SCIEZKA_SLOWNIKI), konf.timeout_s, transport)
-        wynik(slowniki.get("dictionaryVersion") in konf.wersje_slownika,
-              f"słownik {slowniki.get('dictionaryVersion')} (akceptowane: {konf.wersje_slownika})")
+        wynik(slowniki.get("dictionaryVersion") in konf.wersje_slownika and _zgodny_slownik(slowniki, konf),
+              f"słownik {slowniki.get('dictionaryVersion')}, klasa {konf.klasa_urzadzenia} i sygnały")
         _, klucze = _pobierz_json(konf.adres(SCIEZKA_KLUCZ), konf.timeout_s, transport)
-        biezacy = (klucze.get("current") or {}).get("kid")
-        wynik(biezacy in konf.aktywne_klucze(teraz()),
-              f"serwer podpisuje kluczem {biezacy}; w konfiguracji: {[k.kid for k in konf.klucze]}")
-    except (BladSieci, ValueError, AttributeError) as blad:
+        if not _metadane_kluczy(klucze) or klucze.get("environment") != konf.srodowisko:
+            raise ValueError("zestaw kluczy: błędna struktura, środowisko lub algorytm")
+        wpis = klucze["current"]
+        kid = wpis.get("kid")
+        odcisk = _odcisk_wpisu(wpis)
+        chwila = teraz()
+        termin = _data_waznosci(wpis.get("retiresAt"))
+        lokalny = konf.aktywne_klucze(chwila).get(kid) if isinstance(kid, str) else None
+        wynik(lokalny is not None and (termin is None or chwila < termin)
+              and odcisk == odcisk_klucza(lokalny) == str(wpis.get("fingerprintSha256")).lower(),
+              f"bieżący klucz Ed25519 kid={kid}, SHA-256 SPKI DER={odcisk} (API i konfiguracja)")
+    except (BladSieci, BladKonfiguracji, ValueError) as blad:
         wynik(False, f"odczyt metadanych: {blad}")
 
     try:
@@ -1506,7 +1579,7 @@ def polecenie_sprawdz(konf: Konfiguracja, transport=pobierz, teraz: Callable[[],
         wynik(False, f"pobranie feedu: {blad}")
         return 1
     wynik(odp.status == 200 and _jest_json(odp), f"feed: HTTP {odp.status}, {odp.naglowki.get('content-type')}")
-    if odp.status != 200:
+    if odp.status != 200 or not _jest_json(odp):
         return 1
     chwila = teraz()
     rozjazd = rozjazd_zegara(odp, chwila)
@@ -1562,22 +1635,28 @@ def _inicjalizuj_z_blokada(konf, wymus, transport, teraz):
         return 1
     feed = wczytaj_json(odp.cialo)
     chwila = teraz()
+    rozjazd = rozjazd_zegara(odp, chwila)
+    if rozjazd is None or abs(rozjazd) > konf.max_rozjazd_zegara_s:
+        print("Brak wiarygodnego czasu HTTP. Sprawdź nagłówek Date i synchronizację zegara.", file=sys.stderr)
+        return 1
     ocena = ocen_feed(feed, Stan(), konf, chwila)
     if not ocena.przyjety:
         print(f"Feed odrzucony ({ocena.powod}) - stan nie został utworzony", file=sys.stderr)
         return 1
-    stan = poprzedni or Stan(strumien=konf.strumien)
+    stan = poprzedni or Stan(strumien=konf.strumien, serwer=konf.serwer)
     stan.utworzono = stan.utworzono or iso(chwila)
-    stan.ostatnia_sekwencja = max(stan.ostatnia_sekwencja, feed["sequence"])  # nigdy nie maleje
-    if feed["sequence"] == stan.ostatnia_sekwencja:
-        stan.ostatni_etag = odp.naglowki.get("etag")
-        stan.feed_wygasa = feed["feedExpiresAt"]
+    if feed["sequence"] < stan.ostatnia_sekwencja:
+        print("Feed starszy od zachowanego stanu.", file=sys.stderr)
+        return 1
+    stan.ostatnia_sekwencja = feed["sequence"]
+    stan.ostatni_etag = odp.naglowki.get("etag")
+    stan.feed_wygasa = feed["feedExpiresAt"]
     horyzont = ocena.zachowaj_do or chwila + RETENCJA
     zastane = 0
     pary = PARY_KOMEND | ({(ALL_CLEAR, SYGNAL_ODWOLANIA)} if konf.profil_iot == "0.2" else set())
     kandydaci = [
         k for k in feed["activeCommands"]
-        if feed["sequence"] == stan.ostatnia_sekwencja and isinstance(k, dict)
+        if isinstance(k, dict) and k.get("state") == "Published" and k.get("capStatus") == "Actual"
         and isinstance(k.get("iotCommandId"), str) and k["iotCommandId"]
         and (str(k.get("commandType")), str(k.get("signalCode"))) in pary
         and k.get("targetDeviceClass") == konf.klasa_urzadzenia and komenda_obejmuje(k, konf.terc)
@@ -1592,6 +1671,9 @@ def _inicjalizuj_z_blokada(konf, wymus, transport, teraz):
             stan.komendy[cid] = {"decyzja": "zastana_przy_inicjalizacji", "czas": iso(chwila),
                                  "zachowaj_do": iso(horyzont)}
             zastane += 1
+    if teraz() >= czas_iso(feed["feedExpiresAt"]):
+        print("Kopia wygasła podczas inicjalizacji.", file=sys.stderr)
+        return 1
     if sciezka.exists():
         kopia = sciezka.with_name(f"{sciezka.name}.bak-{teraz().strftime('%Y%m%dT%H%M%S%fZ')}")
         shutil.copy2(sciezka, kopia)
@@ -1631,6 +1713,8 @@ def polecenie_uruchom(konf: Konfiguracja, raz: bool) -> int:
                     if odbiornik.syrena.niepotwierdzone_off or stop.wait(0.25):
                         break
                     odbiornik.sprawdz_odroczenie()
+                if not odbiornik.odczyt_ok or odbiornik._awaria_stanu:
+                    return 1
             else:
                 odbiornik.petla(stop)
         finally:
@@ -1647,7 +1731,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--wersja", action="version", version=WERSJA)
     pod = parser.add_subparsers(dest="polecenie", required=True)
     p_klucz = pod.add_parser("klucz", help="pobierz klucze publiczne do potwierdzenia poza pasmem")
-    p_klucz.add_argument("--serwer", default="https://alarm.soia.info")
+    p_klucz.add_argument("--serwer", default="https://alarm.gov.pl")
     p_klucz.add_argument("--zapisz-do", type=Path, help="katalog na pliki PEM (bez kluczy wycofanych)")
     for nazwa, opis in (("sprawdz", "jednorazowa diagnostyka (niczego nie zmienia)"),
                         ("inicjalizuj", "pierwsze utworzenie trwałego stanu"),
@@ -1671,7 +1755,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if argumenty.polecenie == "inicjalizuj":
             return polecenie_inicjalizuj(konf, argumenty.wymus)
         return polecenie_uruchom(konf, argumenty.raz)
-    except (BladKonfiguracji, BladStanu, BladSieci, RuntimeError, OSError) as blad:
+    except (BladKonfiguracji, BladStanu, BladSieci, RuntimeError, OSError, ValueError) as blad:
         log.error("%s", blad)
         return 2
 

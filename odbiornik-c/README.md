@@ -6,8 +6,8 @@ Odbiornik w C pokazuje, jak połączyć klienta publicznego IoT Feed z lokalnym 
 |---|---|
 | Język | C11 + POSIX (Linux; kompiluje się też na macOS) |
 | Zależności | libcurl, OpenSSL 1.1.1+ (libcrypto), ALSA (`libasound`) dla wyjścia audio |
-| Wersja | 1.0.0, 17.11.2026, projekt do akceptacji BIŁ KG PSP |
-| Testy | 226 asercji (`make test`), ASan/UBSan (`make asan`), koniec do końca ze stanowiskiem testowym (`make e2e`) |
+| Wersja | 1.2.0, konfiguracja do obserwacji alarm.gov.pl |
+| Testy | Testy jednostkowe i integracyjne (`make test`), ASan/UBSan (`make asan`), koniec do końca ze stanowiskiem testowym (`make e2e`) |
 
 ## 1. Jak to działa
 
@@ -87,26 +87,37 @@ W plikach widać rozbieg ok. 2 s do ok. 840 Hz. Przed odbiorem potwierdź z Oper
 
 Do lokalnej próby wykonaj `make test`. Na macOS potrzebujesz narzędzi wiersza poleceń Xcode i OpenSSL 3 z Homebrew. Na Linuksie do próby ALSA dodaj `libasound2-dev` i zbuduj przez `make ALSA=1 test`. [Scenariusz integracyjny](../INTEGRACJA.md#4-uruchom-obie-implementacje-na-tym-samym-stanowisku) korzysta z symulacji i działa w obu systemach.
 
-Poniższy układ ścieżek dotyczy przygotowania plików na Linuksie. Instalowany przykład wskazuje serwer testowy `alarm.soia.info`. Dla docelowego `alarm.gov.pl` przygotuj osobny plik konfiguracyjny zgodnie z [instrukcją konfiguracji dla produkcji](../INTEGRACJA.md#konfiguracja-dla-produkcji). Termin uruchomienia toru ustala właściciel po próbach.
+Po kompilacji polecenie `./odbiornik-iot-feed sprawdz -k konfiguracja.przyklad.json` sprawdzi połączenie z alarm.gov.pl. Przykład pracuje w obserwacji z wyjściem `symulacja`. Do tego odczytu wystarczy wersja bez ALSA i plików WAV.
+
+Poniższe polecenia dotyczą nowej instalacji w katalogu `odbiornik-c/`. Przy aktualizacji zachowaj własną konfigurację, klucze i stan. [Przejście z instalacji testowej](../INTEGRACJA.md#konfiguracja-dla-produkcji)
 
 ```sh
-sudo apt install build-essential libcurl4-openssl-dev libssl-dev libasound2-dev
+sudo apt install build-essential libcurl4-openssl-dev libssl-dev libasound2-dev ca-certificates
+make clean
 make ALSA=1
 sudo install -m 0755 odbiornik-iot-feed /usr/local/bin/
 sudo useradd --system --home /var/lib/odbiornik-iot-feed --shell /usr/sbin/nologin --groups audio odbiornik
 sudo install -d -o odbiornik -g odbiornik -m 0750 /var/lib/odbiornik-iot-feed
-sudo install -d -m 0755 /etc/odbiornik-iot-feed/klucze /opt/soia/syreny_v20250528
+sudo install -d -m 0755 /etc/odbiornik-iot-feed/klucze
+sudo install -m 0644 klucze/plcap-iot-gov-2026-01.pem /etc/odbiornik-iot-feed/klucze/
 sudo install -m 0644 konfiguracja.przyklad.json /etc/odbiornik-iot-feed/konfiguracja.json
-sudo install -m 0644 pakiety/syreny_v20250528/manifest.json /opt/soia/syreny_v20250528/
-# Potwierdzone pliki WAV skopiuj do /opt/soia/syreny_v20250528/ z prawem odczytu dla usługi.
 sudo install -m 0644 systemd/odbiornik-iot-feed.service /etc/systemd/system/
+sudo systemctl daemon-reload
 ```
 
-Klucz publiczny Operatora kopiuje się do `/etc/odbiornik-iot-feed/klucze/` po potwierdzeniu odcisku poza kanałem pobrania. [Pozyskanie klucza](../ZRODLA.md)
+Po wpisaniu właściwego TERC sprawdź odczyt na koncie usługi. Inicjalizację wykonaj tylko przy pierwszym uruchomieniu.
+
+```sh
+konf=/etc/odbiornik-iot-feed/konfiguracja.json
+sudo -u odbiornik /usr/local/bin/odbiornik-iot-feed sprawdz -k "$konf" &&
+sudo -u odbiornik /usr/local/bin/odbiornik-iot-feed inicjalizuj -k "$konf" &&
+sudo systemctl start odbiornik-iot-feed.service
+sudo journalctl -u odbiornik-iot-feed.service -n 30 --no-pager
+```
 
 ## 4. Konfiguracja
 
-Wspólne pola opisuje [konfiguracja integracji](../INTEGRACJA.md#1-przygotuj-dane-dla-konkretnego-urządzenia). Parser C przyjmuje liczby całkowite. Parametry sekcji `wyjscie` dla toru audio podaje tabela.
+Wspólne pola opisuje [konfiguracja integracji](../INTEGRACJA.md#1-przygotuj-dane-dla-konkretnego-urządzenia). Parser C przyjmuje liczby całkowite. Blok `_wyjscie_dla_audio` jest nieaktywnym szablonem. Przy przygotowaniu odłączonego stanowiska przenieś jego zawartość do `wyjscie`, dopasuj parametry i umieść zatwierdzone WAV wraz z manifestem w katalogu wskazanym przez `pakiet`. Sprawdź je przez `pakiet -k KONF`. Polecenie `odtworz` steruje wyjściem lokalnie nawet w trybie obserwacji. Opcja `--bez-ptt` pozostawia aktywny tor audio. Parametry sekcji `wyjscie` dla toru audio podaje tabela.
 
 | Pole | Przykład | Znaczenie |
 |---|---|---|

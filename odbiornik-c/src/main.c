@@ -19,6 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -58,8 +59,8 @@ static int czytaj_plik(const char *sciezka, char **dane, size_t *dl) {
 
 static j_wartosc *pobierz_json(const char *url, int timeout, http_odp_t *odp, char *blad, size_t dlb) {
     if (http_pobierz(NULL, url, NULL, timeout, odp, blad, dlb)) return NULL;
-    if (odp->status != 200) {
-        snprintf(blad, dlb, "%s: HTTP %ld", url, odp->status);
+    if (odp->status != 200 || !http_jest_json(odp)) {
+        snprintf(blad, dlb, "HTTP %ld, Content-Type=%s", odp->status, odp->content_type);
         return NULL;
     }
     return j_parsuj(odp->cialo, odp->dl, blad, dlb);
@@ -82,6 +83,65 @@ static int wynik_linia(int ok, const char *fmt, ...) {
 
 /* ---- klucz ---------------------------------------------------------------------- */
 
+static int pole_rowne(const j_wartosc *d, const char *pole, const char *wartosc) {
+    const char *t = j_tekst(j_pole(d, pole));
+    return t && !strcmp(t, wartosc);
+}
+
+static int metadane_kluczy(const j_wartosc *d) {
+    const j_wartosc *w = j_pole(d, "current"), *p = j_pole(d, "previous");
+    return pole_rowne(d, "alg", "Ed25519") && w && w->typ == J_OBIEKT && p && p->typ == J_TABLICA &&
+           (pole_rowne(d, "environment", "production") || pole_rowne(d, "environment", "demo"));
+}
+
+static int odcisk_wpisu(const j_wartosc *w, char odcisk[65]) {
+    const char *pem = j_tekst(j_pole(w, "publicKeyPem"));
+    char blad[128];
+    if (!pem) return -1;
+    kr_klucz *k = kr_klucz_z_pem(pem, strlen(pem), blad, sizeof blad);
+    if (!k) return -1;
+    int wynik = kr_odcisk(k, odcisk);
+    kr_klucz_zwolnij(k);
+    return wynik;
+}
+
+static int wycofany_klucz(const j_wartosc *w, int64_t teraz) {
+    const j_wartosc *data = j_pole(w, "retiresAt");
+    if (!data || data->typ == J_NULL) return 0;
+    int64_t termin;
+    if (czas_data_parsuj(j_tekst(data), &termin)) return -1;
+    return termin <= teraz;
+}
+
+/* Pobieranie pomocnicze. Nie zastępuj istniejącego PEM przy rotacji. */
+static int zapisz_pem(const char *katalog, const char *kid, const char *pem) {
+    const char *znaki = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    char sciezka[K_SCIEZKA];
+    if (!*kid || !strchr(znaki, *kid) || strlen(kid) > 127) return -1;
+    for (const char *p = kid; *p; p++)
+        if (!strchr(znaki, *p) && !strchr("_.-", *p)) return -1;
+    if (snprintf(sciezka, sizeof sciezka, "%s/%s.pem", katalog, kid) >= (int)sizeof sciezka) return -1;
+    if (mkdir(katalog, 0755) && errno != EEXIST) return -1;
+    size_t n = strlen(pem);
+    while (n && (pem[n - 1] == '\r' || pem[n - 1] == '\n')) n--;
+    FILE *f = fopen(sciezka, "wx");
+    if (!f) {
+        struct stat st;
+        size_t dl;
+        char *dane;
+        if (errno != EEXIST || lstat(sciezka, &st) || !S_ISREG(st.st_mode) ||
+            czytaj_plik(sciezka, &dane, &dl)) return -1;
+        while (dl && (dane[dl - 1] == '\r' || dane[dl - 1] == '\n')) dl--;
+        int zgodny = dl == n && !memcmp(dane, pem, n);
+        free(dane);
+        return zgodny ? 0 : -1;
+    }
+    int ok = fwrite(pem, 1, n, f) == n && fputc('\n', f) != EOF;
+    if (fclose(f) || !ok) return -1;
+    printf("      zapisano: %s\n", sciezka);
+    return 0;
+}
+
 static int polecenie_klucz(const char *serwer, const char *zapisz_do) {
     char url[320], blad[256];
     http_odp_t odp;
@@ -93,6 +153,11 @@ static int polecenie_klucz(const char *serwer, const char *zapisz_do) {
         fprintf(stderr, "Nie można pobrać kluczy: %s\n", blad);
         return 1;
     }
+    if (!metadane_kluczy(d)) {
+        fprintf(stderr, "Niepoprawne metadane zestawu kluczy\n");
+        j_zwolnij(d);
+        return 1;
+    }
     printf("Serwer: %s  środowisko: %s  algorytm: %s\n", serwer, j_tekst(j_pole(d, "environment")),
            j_tekst(j_pole(d, "alg")));
     const j_wartosc *poprzednie = j_pole(d, "previous");
@@ -102,29 +167,21 @@ static int polecenie_klucz(const char *serwer, const char *zapisz_do) {
         const char *kid = j_tekst(j_pole(w, "kid")), *pem = j_tekst(j_pole(w, "publicKeyPem"));
         const char *dekl = j_tekst(j_pole(w, "fingerprintSha256")), *wyc = j_tekst(j_pole(w, "retiresAt"));
         char odcisk[65];
-        int64_t t;
-        if (!kid || !pem) continue;
-        kr_klucz *k = kr_klucz_z_pem(pem, strlen(pem), blad, sizeof blad);
-        if (!k || kr_odcisk(k, odcisk)) {
-            printf("  [%s] %s: materiał nieczytelny (%s)\n", i ? "poprzedni" : "bieżący", kid, blad);
-            kr_klucz_zwolnij(k);
+        int wycofany = wycofany_klucz(w, czas_systemowy_us());
+        if (!kid || !*kid || !pem || odcisk_wpisu(w, odcisk) || wycofany < 0) {
+            printf("  [%s] niepoprawny kid, PEM lub data wycofania\n", i ? "poprzedni" : "bieżący");
             kod = 1;
             continue;
         }
-        kr_klucz_zwolnij(k);
-        int wycofany = wyc && czas_data_parsuj(wyc, &t) == 0 && t <= czas_systemowy_us();
         int zgodny = dekl && strcasecmp(dekl, odcisk) == 0;
         printf("  [%s] kid=%s aktywowany=%s wycofanie=%s%s\n", i ? "poprzedni" : "bieżący", kid,
                j_tekst(j_pole(w, "activatedAt")) ? j_tekst(j_pole(w, "activatedAt")) : "-", wyc ? wyc : "-",
                wycofany ? "  (WYCOFANY - nie dodawać)" : "");
         printf("      odcisk SHA-256 SPKI DER: %s (%s)\n", odcisk, zgodny ? "zgodny z deklarowanym" : "NIEZGODNY z deklarowanym");
-        if (!zgodny) kod = 1;
-        if (zapisz_do && !wycofany) {
-            char sciezka[K_SCIEZKA];
-            snprintf(sciezka, sizeof sciezka, "%s/%s.pem", zapisz_do, kid);
-            FILE *f = fopen(sciezka, "w");
-            if (f && fprintf(f, "%s\n", pem) > 0) printf("      zapisano: %s\n", sciezka);
-            if (f) fclose(f);
+        if (!zgodny || (!i && wycofany)) kod = 1;
+        if (zapisz_do && zgodny && !wycofany && zapisz_pem(zapisz_do, kid, pem)) {
+            fprintf(stderr, "Nie zapisano PEM dla %s. Sprawdź nazwę, katalog i istniejące pliki.\n", kid);
+            kod = 1;
         }
     }
     printf("\nPrzed wpisaniem klucza do konfiguracji potwierdź odcisk POZA tym kanałem (administrator KG PSP / "
@@ -135,40 +192,67 @@ static int polecenie_klucz(const char *serwer, const char *zapisz_do) {
 
 /* ---- sprawdz -------------------------------------------------------------------- */
 
+static int zawiera_tekst(const j_wartosc *lista, const char *kod) {
+    if (!lista || lista->typ != J_TABLICA) return 0;
+    for (size_t i = 0; i < lista->n_el; i++) {
+        const char *t = j_tekst(lista->el[i]);
+        if (t && !strcmp(t, kod)) return 1;
+    }
+    return 0;
+}
+
+static int zgodny_slownik(const j_wartosc *d, const konf_t *k) {
+    const j_wartosc *kody = j_pole(d, "signalCodes");
+    return zawiera_tekst(j_pole(d, "deviceClasses"), k->klasa) &&
+           zawiera_tekst(kody, "SIREN_ALARM_MODULATED_3M") && zawiera_tekst(kody, "SIREN_CANCEL_PENDING") &&
+           (!konf_v02(k) || zawiera_tekst(kody, "SIREN_ALL_CLEAR_CONTINUOUS_3M"));
+}
+
 static int polecenie_sprawdz(const konf_t *k) {
-    char url[320], blad[256];
+    char url[320], blad[256] = "";
     http_odp_t odp;
     int ok = 1;
-    kr_wpis klucze[K_MAKS_KLUCZY];
+    printf("Źródło: %s%s  środowisko: %s\n", k->serwer, odb_sciezka_feedu(k), k->srodowisko);
     snprintf(url, sizeof url, "%s%s", k->serwer, konf_v02(k) ? "/api/v1/iot/0.2/profile" : SCIEZKA_PROFIL);
     j_wartosc *p = pobierz_json(url, k->timeout_s, &odp, blad, sizeof blad);
     http_odp_zwolnij(&odp);
     if (p) {
-        const char *wersja = j_tekst(j_pole(p, "profileVersion"));
-        int zna = 0;
-        for (size_t i = 0; wersja && i < k->n_wp; i++) zna |= strcmp(k->wersje_profilu[i], wersja) == 0;
-        ok &= wynik_linia(zna && j_tekst(j_pole(p, "profile")) && strcmp(j_tekst(j_pole(p, "profile")), PROFIL_IOT) == 0,
-                          "profil %s %s", j_tekst(j_pole(p, "profile")), wersja ? wersja : "?");
-    } else {
-        ok &= wynik_linia(0, "profil: %s", blad);
-    }
+        const j_wartosc *odczyt = j_pole(p, "readOnly");
+        const char *profil = j_tekst(j_pole(p, "profile")), *wersja = j_tekst(j_pole(p, "profileVersion"));
+        ok &= wynik_linia(pole_rowne(p, "profile", PROFIL_IOT) && pole_rowne(p, "profileVersion", k->wersje_profilu[0]) &&
+                          pole_rowne(p, "direction", "one-way") && odczyt && odczyt->typ == J_PRAWDA &&
+                          pole_rowne(p, "executionProof", "not-provided-by-feed") && zgodny_slownik(p, k),
+                          "profil %s %s, odczyt jednokierunkowy, klasa i sygnały", profil ? profil : "?", wersja ? wersja : "?");
+    } else ok &= wynik_linia(0, "profil: %s", blad);
     j_zwolnij(p);
+
     snprintf(url, sizeof url, "%s%s", k->serwer, konf_v02(k) ? "/api/v1/iot/0.2/dictionaries" : SCIEZKA_SLOWNIKI);
     p = pobierz_json(url, k->timeout_s, &odp, blad, sizeof blad);
     http_odp_zwolnij(&odp);
     const char *slownik = j_tekst(j_pole(p, "dictionaryVersion"));
-    int zna = 0;
-    for (size_t i = 0; slownik && i < k->n_ws; i++) zna |= strcmp(k->wersje_slownika[i], slownik) == 0;
-    ok &= wynik_linia(zna, "słownik %s", slownik ? slownik : blad);
+    ok &= wynik_linia(pole_rowne(p, "dictionaryVersion", k->wersje_slownika[0]) && zgodny_slownik(p, k),
+                      "słownik %s, klasa %s i sygnały", slownik ? slownik : (p ? "?" : blad), k->klasa);
     j_zwolnij(p);
+
     snprintf(url, sizeof url, "%s%s", k->serwer, SCIEZKA_KLUCZ);
     p = pobierz_json(url, k->timeout_s, &odp, blad, sizeof blad);
     http_odp_zwolnij(&odp);
-    const char *biezacy = j_tekst(j_pole(j_pole(p, "current"), "kid"));
-    size_t n_kl = konf_aktywne_klucze(k, czas_systemowy_us(), klucze, K_MAKS_KLUCZY);
-    zna = 0;
-    for (size_t i = 0; biezacy && i < n_kl; i++) zna |= strcmp(klucze[i].kid, biezacy) == 0;
-    ok &= wynik_linia(zna, "serwer podpisuje kluczem %s; w konfiguracji aktywnych kluczy: %zu", biezacy ? biezacy : "?", n_kl);
+    const j_wartosc *wpis = j_pole(p, "current");
+    const char *kid = j_tekst(j_pole(wpis, "kid")), *dekl = j_tekst(j_pole(wpis, "fingerprintSha256"));
+    int64_t chwila = czas_systemowy_us();
+    int zgodny = 0;
+    char odcisk[65] = "?";
+    if (metadane_kluczy(p) && pole_rowne(p, "environment", k->srodowisko) && kid && dekl &&
+        !wycofany_klucz(wpis, chwila) && !odcisk_wpisu(wpis, odcisk) && !strcasecmp(dekl, odcisk)) {
+        for (size_t i = 0; i < k->n_kluczy; i++) {
+            const k_klucz_t *lokalny = &k->klucze[i];
+            if ((!lokalny->ma_termin || chwila < lokalny->wazny_do_us) &&
+                !strcmp(lokalny->kid, kid) && !strcmp(lokalny->odcisk, odcisk)) zgodny = 1;
+        }
+    }
+    if (p) ok &= wynik_linia(zgodny, "bieżący klucz Ed25519 kid=%s, SHA-256 SPKI DER=%s (API i konfiguracja)",
+                             kid ? kid : "?", odcisk);
+    else ok &= wynik_linia(0, "zestaw kluczy: %s", blad);
     j_zwolnij(p);
 
     snprintf(url, sizeof url, "%s%s", k->serwer, odb_sciezka_feedu(k));
@@ -176,13 +260,16 @@ static int polecenie_sprawdz(const konf_t *k) {
         wynik_linia(0, "pobranie feedu: %s", blad);
         return 1;
     }
-    ok &= wynik_linia(odp.status == 200, "feed: HTTP %ld, %s", odp.status, odp.content_type);
+    if (!wynik_linia(odp.status == 200 && http_jest_json(&odp), "feed: HTTP %ld, %s", odp.status, odp.content_type)) {
+        http_odp_zwolnij(&odp);
+        return 1;
+    }
     int64_t teraz = czas_systemowy_us(), data;
     int jest_data = odp.date[0] && czas_http_parsuj(odp.date, &data) == 0;
     double rozjazd = jest_data ? (double)(teraz - data) / US_NA_S : 0;
-    ok &= wynik_linia(jest_data && rozjazd < k->max_rozjazd_s && rozjazd > -k->max_rozjazd_s,
+    ok &= wynik_linia(jest_data && rozjazd <= k->max_rozjazd_s && rozjazd >= -k->max_rozjazd_s,
                       "zegar urządzenia względem nagłówka Date: %.1f s", rozjazd);
-    j_wartosc *feed = odp.status == 200 ? j_parsuj(odp.cialo, odp.dl, blad, sizeof blad) : NULL;
+    j_wartosc *feed = j_parsuj(odp.cialo, odp.dl, blad, sizeof blad);
     http_odp_zwolnij(&odp);
     if (feed) {
         j_wartosc *stan = stan_nowy(teraz);
@@ -326,18 +413,27 @@ static int polecenie_inicjalizuj(const konf_t *k, int wymus) {
     if (poprzedni && stan_przypnij(poprzedni, k, 0, blad, sizeof blad)) {
         fprintf(stderr, "%s\n", blad);
         j_zwolnij(poprzedni);
-        return 1;
+        return 2;
     }
     http_odp_t odp;
     snprintf(url, sizeof url, "%s%s", k->serwer, odb_sciezka_feedu(k));
-    if (http_pobierz(NULL, url, NULL, k->timeout_s, &odp, blad, sizeof blad) || odp.status != 200) {
-        fprintf(stderr, "Nie można pobrać feedu: %s\n", odp.status ? "HTTP" : blad);
+    j_wartosc *feed = pobierz_json(url, k->timeout_s, &odp, blad, sizeof blad);
+    if (!feed) {
+        fprintf(stderr, "Nie można pobrać feedu: %s\n", blad);
         http_odp_zwolnij(&odp);
         j_zwolnij(poprzedni);
         return 1;
     }
     int64_t teraz = czas_systemowy_us();
-    j_wartosc *feed = j_parsuj(odp.cialo, odp.dl, blad, sizeof blad), *pusty = stan_nowy(teraz);
+    int64_t data;
+    if (czas_http_parsuj(odp.date, &data) || llabs((long long)(teraz - data)) > (long long)k->max_rozjazd_s * US_NA_S) {
+        fprintf(stderr, "Brak wiarygodnego czasu HTTP. Sprawdź nagłówek Date i synchronizację zegara.\n");
+        j_zwolnij(feed);
+        http_odp_zwolnij(&odp);
+        j_zwolnij(poprzedni);
+        return 1;
+    }
+    j_wartosc *pusty = stan_nowy(teraz);
     ocena_t oc;
     if (!pusty || stan_przypnij(pusty, k, 1, blad, sizeof blad)) {
         j_zwolnij(poprzedni);
@@ -470,8 +566,9 @@ static int polecenie_uruchom(const konf_t *k, int raz) {
     if (o.tor_zajety(&o))
         dz(D_WARNING, "zdarzenie=CYKL_KONTYNUOWANY - rozpoczęty sygnał dokończy nadzorca cyklu (FUN-06)");
     dz(D_INFO, "zdarzenie=STOP_USLUGI");
+    int kod = o.blad_stanu || (raz && !o.odczyt_ok) ? 1 : 0;
     odb_zwolnij(&o);
-    return 0;
+    return kod;
 }
 
 static void uzycie(void) {
@@ -490,7 +587,7 @@ static void uzycie(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *polecenie = NULL, *plik_konf = NULL, *serwer = "https://alarm.soia.info", *zapisz_do = NULL;
+    const char *polecenie = NULL, *plik_konf = NULL, *serwer = "https://alarm.gov.pl", *zapisz_do = NULL;
     const char *argumenty[2] = {NULL, NULL};
     int n_arg = 0, wymus = 0, raz = 0, bez_ptt = 0, potwierdzam = 0;
     char blad[512], adres[256];

@@ -1,0 +1,1 @@
+{"environment":"production","alg":"Ed25519","current":{"kid":"plcap-iot-gov-2026-01","publicKeyPem":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAUn4rHIkkL9d8HqJ5tcwB4CCrnMpa9PKbKv+OEtlyNpE=\n-----END PUBLIC KEY-----","fingerprintSha256":"60d70f1010bb4301a029c67db1e96d89772fff7d6c0a9464c6070dc2d0faa8eb","activatedAt":"2026-12-10"},"previous":[]}

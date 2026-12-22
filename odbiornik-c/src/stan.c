@@ -82,7 +82,7 @@ j_wartosc *stan_wczytaj(const char *sciezka, int *brak, char *blad, size_t dlb) 
             if (!id || !id[0]) goto uszkodzony;
         }
         if (strstr(klucz, "|0.2|2026.2") && stan_pojemnosc(s, NULL, 0, NULL)) goto uszkodzony;
-    } else if (j_pole(s, "strumien") || j_pole(s, "tombstones")) {
+    } else if (j_pole(s, "strumien") || j_pole(s, "tombstones") || j_pole(s, "serwer")) {
         goto uszkodzony;
     }
     return s;
@@ -171,13 +171,18 @@ int stan_przypnij(j_wartosc *s, const konf_t *k, int nowy, char *blad, size_t dl
     char klucz[112];
     konf_strumien(k, klucz, sizeof klucz);
     const char *obecny = stan_tekst(s, "strumien");
-    if (obecny && strcmp(obecny, klucz) == 0) return 0;
-    if (obecny || (!nowy && konf_v02(k))) {
+    if ((obecny && strcmp(obecny, klucz)) || (!obecny && !nowy && konf_v02(k))) {
         snprintf(blad, dl, "inny strumień: dla %s zainicjalizuj osobny plik stanu", klucz);
         return -1;
     }
-    if (!s || j_ustaw_tekst(s, "strumien", klucz) || j_ustaw(s, "tombstones", j_nowy(J_TABLICA)) ||
-        j_ustaw(s, "wersja_stanu", j_nowa_liczba(2))) {
+    const char *serwer = stan_tekst(s, "serwer");
+    if (j_pole(s, "serwer") && (!serwer || strcmp(serwer, k->serwer))) {
+        snprintf(blad, dl, "plik stanu należy do innego serwera; zainicjalizuj osobny plik");
+        return -1;
+    }
+    if (!s || (!serwer && j_ustaw_tekst(s, "serwer", k->serwer)) ||
+        (!obecny && (j_ustaw_tekst(s, "strumien", klucz) || j_ustaw(s, "tombstones", j_nowy(J_TABLICA)) ||
+                      j_ustaw(s, "wersja_stanu", j_nowa_liczba(2))))) {
         snprintf(blad, dl, "nie można przypisać tożsamości strumienia");
         return -1;
     }

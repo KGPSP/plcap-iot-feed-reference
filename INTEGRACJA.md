@@ -1,12 +1,12 @@
 # Integracja z publicznym IoT Feed
 
-Odbiornik działa lokalnie przy syrenie. Pobiera podpisany wykaz poleceń z serwera wskazanego w konfiguracji, kwalifikuje komendy i przekazuje decyzję do wyjścia dobranego do urządzenia. Do prób służy instalacja testowa `https://alarm.soia.info`. Docelowym adresem produkcyjnym jest `https://alarm.gov.pl`.
+Odbiornik działa lokalnie przy syrenie. Pobiera podpisany wykaz poleceń z serwera wskazanego w konfiguracji, kwalifikuje komendy i przekazuje decyzję do wyjścia dobranego do urządzenia. Przykłady wykonują odczyt z `https://alarm.gov.pl`. Do prób z komendami służy lokalne stanowisko `demo` z własnym kluczem. [Dokumentacja IoT Feed](https://alarm.gov.pl/dokumentacja/iot-feed)
 
 | Warstwa | Co opisuje |
 |---|---|
 | CAP 1.2 | Format komunikatu ostrzegawczego, w tym status, typ wiadomości i obszar. [Standard OASIS](https://docs.oasis-open.org/emergency/cap/v1.2/CAP-v1.2-os.html) |
 | PL-CAP | Polski profil komunikatu CAP. |
-| `PL-CAP-DIST-IOT` | Profil dystrybucji poleceń do urządzeń. W tym przykładzie sterownik czyta JSON przez HTTPS i weryfikuje podpis Ed25519. [Metadane profilu instalacji testowej](https://alarm.soia.info/api/v1/iot/profile) |
+| `PL-CAP-DIST-IOT` | Profil dystrybucji poleceń do urządzeń. W tym przykładzie sterownik czyta JSON przez HTTPS i weryfikuje podpis Ed25519. [Metadane profilu 0.1](https://alarm.gov.pl/api/v1/iot/profile) |
 
 Publiczny odczyt wykorzystuje `GET`. `eventWindow` daje kontekst, a wejściem do kwalifikacji wyjścia jest `activeCommands`. Potwierdzenie lokalnego wykonania zostaje w dzienniku urządzenia.
 
@@ -49,50 +49,61 @@ Katalog adresów, odsyłacze do GUS, próbki i pochodzenie WAV są w [Źródłac
 
 ### Konfiguracja dla produkcji
 
-1. Przygotuj oddzielny plik konfiguracji. Wpisz `"serwer": "https://alarm.gov.pl"` i uzgodniony z Operatorem `profil_iot`. W `srodowisko` wpisz oczekiwaną wartość podpisanego pola `environment` potwierdzoną dla tego strumienia. Przykłady testowe mają `srodowisko` ustawione na `production`, ponieważ taką wartość zawierała koperta z `alarm.soia.info`.
-2. Zastąp całą testową listę `klucze`. Od Operatora uzyskaj dla `alarm.gov.pl` produkcyjny klucz publiczny Ed25519 i potwierdź niezależnym kanałem jego `kid` i pełny odcisk SHA-256 SPKI DER. Oblicz odcisk z PEM i porównaj go z potwierdzoną wartością. Wpisz `kid`, ścieżkę do tego PEM i odcisk w `klucze[]`. Dołączony do repozytorium PEM dla `alarm.soia.info` służy wyłącznie konfiguracji testowej.
-3. Wskaż osobny `plik_stanu` dla produkcji, np. `/var/lib/odbiornik-iot-feed/stan-produkcja-02.json` dla profilu 0.2. Rozpocznij w trybie `obserwacja`. Po udostępnieniu strumienia przez Operatora wykonaj `sprawdz`, a następnie `inicjalizuj`, aby zapisać początkową sekwencję i historię z docelowej instalacji. Uzgodnij odbiór toru przed przełączeniem na `wykonanie`.
+| Parametr | Wartość w przykładach |
+|---|---|
+| `serwer` | `https://alarm.gov.pl` bez ścieżki dokumentacji ani API |
+| `srodowisko`, `klasa_urzadzenia` | `production`, `SIREN_CONTROLLER` |
+| `profil_iot`, odstęp i timeout | `0.1`, 30 s i 10 s |
+| `kid` | `plcap-iot-gov-2026-01` |
+| SHA-256 klucza publicznego w formacie SPKI DER | `60d70f1010bb4301a029c67db1e96d89772fff7d6c0a9464c6070dc2d0faa8eb` |
+| `plik_stanu` | W katalogu `/var/lib/odbiornik-iot-feed/` plik `stan-alarm-gov-pl-python-01.json` lub `stan-alarm-gov-pl-c-01.json` |
+
+1. Skopiuj przykład z katalogiem `klucze/`. Ustaw siedmiocyfrowy TERC miejsca instalacji. Zostaw `obserwacja` i `symulacja`. Wybierz jeden klient dla danego toru. Jednostki systemd mają wspólną nazwę i ścieżkę konfiguracji, więc instaluje się jeden wariant.
+2. Próbki PEM i odcisk pochodzą z publicznego odczytu 21.12.2026. Porównaj je z [aktualnym zestawem](https://alarm.gov.pl/api/v1/iot/public-key) i [plikiem PEM](https://alarm.gov.pl/api/v1/iot/public-key.pem). Przed dopuszczeniem sprzętu potwierdź u Operatora powiązanie domeny, `kid` i pełnego odcisku poza kanałem pobrania. Odnotuj potwierdzenie w karcie urządzenia. Pole `_zatwierdzil` to miejsce na ten wpis. Odbiornik podczas pracy ufa wyłącznie kluczom przypiętym lokalnie.
+3. Na nowym punkcie przygotuj zapisywalny, trwały katalog stanu. Wykonaj `sprawdz`, potem jednorazowe `inicjalizuj` i `uruchom` w obserwacji. Inicjalizacja zapisze identyfikatory zastanych komend bez uruchamiania wyjścia. Po restarcie używaj istniejącego stanu. Utrata historii wymaga jej odtworzenia i decyzji obsługi.
+4. Przy migracji z `alarm.soia.info` użyj nowej konfiguracji, klucza dla alarm.gov.pl i osobnego pliku stanu. Wcześniejsza instalacja także raportowała `environment=production`. Od 1.2.0 odbiornik zapisuje też adres serwera i odmawia użycia stanu przypisanego do innego adresu, również z `--wymus`. Starszy plik bez pola `serwer` zostanie powiązany przy kolejnym zapisie. Dlatego nie przenoś starego stanu z instalacji testowej.
+5. Uzgodnij próby z właścicielem i wykonaj [odbiór sprzętowy](PROTOKOL-ODBIORU-SPRZETOWEGO.md). Komenda widziana tylko w obserwacji może nadal kwalifikować się do wykonania. Przełączenie na wyjście sprzętowe zaplanuj przy braku aktywnych komend dla punktu, aby trwające polecenie nie wywołało sygnału po zmianie trybu.
 
 ### Wybór profilu i próba odwołania
 
 | `profil_iot` | Słownik i ścieżka | Znaczenie komend |
 |---|---|---|
 | `"0.1"` (domyślny) | `2026.1`, `/api/v1/iot/feed` | START uruchamia alarm. CANCEL_PENDING cicho anuluje wskazany oczekujący start. |
-| `"0.2"` | `2026.2`, `/api/v1/iot/0.2/feed` | Dodatkowo ALL_CLEAR z kodem `SIREN_ALL_CLEAR_CONTINUOUS_3M` wywołuje ciągły sygnał odwołania przez 180 s. Początek emisji musi przypaść w 300-sekundowym oknie decyzji. |
+| `"0.2"` | `2026.2`, `/api/v1/iot/0.2/feed` | Dodatkowo ALL_CLEAR z wymaganym `announcedCommandId`, pustym `replacesCommandIds` i kodem `SIREN_ALL_CLEAR_CONTINUOUS_3M` wywołuje ciągły sygnał odwołania przez 180 s. Początek emisji musi przypaść w 300-sekundowym oknie decyzji. |
 
-`profile` i `dictionaries` są dostępne pod tym samym prefiksem co wybrany feed. Klucze obu profili publikuje `/api/v1/iot/public-key`. Konfiguracje starszego klienta z pojedynczymi wartościami `["0.1"]` i `["2026.1"]` nadal działają. Przy przejściu na 0.2 ustaw `"profil_iot": "0.2"`, usuń stare listy wersji i wskaż osobny `plik_stanu`. Przed włączeniem wyjścia zainicjalizuj stan w trybie obserwacji. W katalogu stanu C można współdzielić jeden fizyczny tor, dlatego lokalna blokada toru i potwierdzenie zwolnienia PTT muszą dotyczyć tej samej instalacji.
+`profile` i `dictionaries` są dostępne pod tym samym prefiksem co wybrany feed. Klucze obu profili publikuje `/api/v1/iot/public-key`. Konfiguracje starszego klienta z pojedynczymi wartościami `["0.1"]` i `["2026.1"]` nadal działają. Obecność kodu odwołania w słowniku 0.2 nie rozstrzyga, czy Operator włączył jego publikację. Przy przejściu na 0.2 ustaw `"profil_iot": "0.2"`, usuń stare listy wersji i wskaż osobny `plik_stanu`, np. zmień końcówkę `-01.json` na `-02.json`. Przed włączeniem wyjścia zainicjalizuj stan w trybie obserwacji. W katalogu stanu C można współdzielić jeden fizyczny tor, dlatego lokalna blokada toru i potwierdzenie zwolnienia PTT muszą dotyczyć tej samej instalacji.
 
 Stanowisko `python3 odbiornik/stanowisko_testowe.py --katalog lab --scenariusz odwolanie` generuje profil 0.2 i klucz demo. Test automatyczny `make -C odbiornik-c e2e-180` odtwarza całą próbę. Wydanie dyspozycji w CAP_ALERT jest odrębną decyzją uprawnionego operatora, zależną od ustawień wdrożenia. [Kontrakt ALL_CLEAR](https://github.com/KGPSP/CAP_ALERT/blob/61b6baebd0d199a9f69a885e0a5da8e8a89d6a67/docs/adr/ADR-0164-dzwiekowe-odwolanie-alarmu-all-clear.md)
 
 ## 2. Sprawdź publiczny odczyt
 
-Poniższe polecenia pobierają dane z instalacji testowej `alarm.soia.info` i zapisują je we wskazanym katalogu. Nagłówki `Date`, `ETag` i `Cache-Control` pomagają odróżnić odpowiedź aktualną od kopii. Kopia ma wartość do badania podpisu po wygaśnięciu, a wykonanie wymaga świeżej odpowiedzi.
+Poniższe polecenia pobierają oba profile i ich wspólny klucz z alarm.gov.pl. Kopie w katalogu tymczasowym służą do porównania z [wynikiem odbiorników](README.md#pierwsze-połączenie-bez-sprzętu). Nagłówki `Date`, `ETag` i `Cache-Control` pomagają odróżnić odpowiedź aktualną od kopii. Kopia ma wartość do badania podpisu po wygaśnięciu, a wykonanie wymaga świeżej odpowiedzi.
 
 ```sh
 odczyt=$(mktemp -d)
-serwer=https://alarm.soia.info
-for zasob in profile dictionaries public-key; do
+serwer=https://alarm.gov.pl
+for zasob in profile dictionaries feed 0.2/profile 0.2/dictionaries 0.2/feed public-key; do
+    plik=$(printf '%s' "$zasob" | tr '/' '-')
     curl --fail --silent --show-error --max-time 10 \
-        -H 'Accept: application/json' \
-        "$serwer/api/v1/iot/$zasob" -o "$odczyt/$zasob.json"
+        -H 'Accept: application/json' -D "$odczyt/$plik.headers" \
+        "$serwer/api/v1/iot/$zasob" -o "$odczyt/$plik.json" || break
 done
 curl --fail --silent --show-error --max-time 10 \
-    -H 'Accept: application/json' -D "$odczyt/feed.headers" \
-    "$serwer/api/v1/iot/feed" -o "$odczyt/feed.json"
+    "$serwer/api/v1/iot/public-key.pem" -o "$odczyt/klucz.pem"
 printf '%s\n' "$odczyt"
 ```
 
 Odcisk oblicza się z reprezentacji DER klucza publicznego `SubjectPublicKeyInfo`. Polecenie poniżej przyjmuje pobrany plik `klucz.pem`. Zapisz w karcie urządzenia wynik porównania z odciskiem uzyskanym od Operatora.
 
 ```sh
-openssl pkey -pubin -in klucz.pem -outform DER | openssl dgst -sha256
+openssl pkey -pubin -in "$odczyt/klucz.pem" -outform DER | openssl dgst -sha256
 ```
 
-Na podstawie konfiguracji `sprawdz` sprawdza bieżące metadane, połączenie, zegar i podpis odpowiedzi. `klucz` służy do pozyskania lub diagnostyki klucza. Zwykłe pobieranie feedu korzysta z lokalnej listy zatwierdzonych kluczy. W czasie rotacji utrzymuj w niej zatwierdzone klucze przez okres uzgodnionego nakładania ważności.
+Polecenie `sprawdz` porównuje klasy i kody sygnałów w profilu i słowniku. Weryfikuje środowisko, algorytm, bieżący `kid`, zgodność odcisku z PEM i lokalnym kluczem, nagłówek Date oraz podpis i świeżość koperty. `klucz` służy do pozyskania lub diagnostyki klucza. Zwykłe pobieranie feedu korzysta z lokalnej listy zatwierdzonych kluczy. W czasie rotacji utrzymuj w niej zatwierdzone klucze przez okres uzgodnionego nakładania ważności.
 
 ## 3. Przenieś reguły do własnego klienta
 
-1. Pobierz ograniczoną rozmiarem odpowiedź przez HTTPS. Przy 429 i 503 uwzględnij `Retry-After`. Odstęp liczy się od odbioru odpowiedzi.
+1. Pobierz ograniczoną rozmiarem odpowiedź przez HTTPS. Przy 429 i 503 uwzględnij `Retry-After`. Okres wskazany przez `Retry-After` licz od odebrania odpowiedzi.
 2. Po sparsowaniu JSON wybierz zaufany klucz po `signature.kid`. Sprawdź Ed25519 i dokładny zakres `["feed-without-signature"]` nad kanonicznym JSON z pominiętym głównym polem `signature`. [Wektory testowe](odbiornik/dane_testowe/)
 3. Sprawdź tożsamość strumienia, klasę i teren urządzenia, świeżość według aktualnego UTC oraz rosnącą sekwencję. W 0.2 zweryfikuj integralność wszystkich komend przed podjęciem decyzji.
 4. Sprawdź klasę i zawieranie TERC dla każdej komendy, również anulowania. Rozpatrz `CANCEL_PENDING`, następnie `START`, a w 0.2 także `ALL_CLEAR`. Odwołanie dźwiękowe działa niezależnie od lokalnej historii START. SIMC, ULIC i niepełny sześciocyfrowy TERC nie kwalifikują wyjścia.
